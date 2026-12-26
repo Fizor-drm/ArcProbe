@@ -6,7 +6,7 @@
 
 **Architecture:** Keep domain contracts free of process and database dependencies. Put read-only byte access and IPS overlays in `ArcProbe.Vfs`, native format checks in `ArcProbe.Inspectors`, SQLite graph operations in `ArcProbe.Xref`, external process control in `ArcProbe.Adapters`, GDB orchestration in `ArcProbe.DynamicProbe`, and all workflows in `ArcProbe.Application`. `ArcProbe.Cli` only parses arguments and formats Application results.
 
-**Tech Stack:** C# with .NET 8 or later, `System.Text.Json`, `Microsoft.Data.Sqlite` 8.0.11, `System.CommandLine` 2.0.0-beta4, xUnit 2.9.2, `xunit.runner.visualstudio` 2.8.2, `coverlet.collector` 6.0.2, and `System.Diagnostics.Process` with `ArgumentList`.
+**Tech Stack:** C# with .NET 8 or later, `System.Text.Json`, `Microsoft.Data.Sqlite` 8.0.11, `System.CommandLine` 2.0.0-beta4.22272.1, xUnit 2.9.2, `xunit.runner.visualstudio` 2.8.2, `coverlet.collector` 6.0.2, and `System.Diagnostics.Process` with `ArgumentList`.
 
 **Spec:** [ArcProbe integration suite design](../specs/2026-12-26-arcprobe-integration-suite-design.md), based on [ArcProbe Specification v1.0](../../ArcProbe_Specification_v1.0.md)
 
