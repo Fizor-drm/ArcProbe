@@ -1,0 +1,18 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\ArcProbe.Domain\ArcProbe.Domain.csproj" />
+    <ProjectReference Include="..\ArcProbe.Vfs\ArcProbe.Vfs.csproj" />
+    <ProjectReference Include="..\ArcProbe.Inspectors\ArcProbe.Inspectors.csproj" />
+    <ProjectReference Include="..\ArcProbe.Xref\ArcProbe.Xref.csproj" />
+    <ProjectReference Include="..\ArcProbe.Adapters\ArcProbe.Adapters.csproj" />
+    <ProjectReference Include="..\ArcProbe.DynamicProbe\ArcProbe.DynamicProbe.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>
