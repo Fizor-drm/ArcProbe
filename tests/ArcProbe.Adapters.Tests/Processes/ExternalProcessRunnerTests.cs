@@ -7,6 +7,59 @@ namespace ArcProbe.Adapters.Tests.Processes;
 public sealed class ExternalProcessRunnerTests
 {
     [Fact]
+    public async Task StartSessionAsync_ExchangesInteractiveInputAndHasIdempotentTermination()
+    {
+        var directory = CreateTemporaryDirectory();
+        try
+        {
+            var scriptPath = await CreateScriptAsync(
+                directory,
+                "$line = [Console]::In.ReadLine()\n" +
+                "[Console]::Out.WriteLine('echo:' + $line)\n" +
+                "[Console]::Out.Flush()\n" +
+                "Start-Sleep -Seconds 30\n",
+                "IFS= read -r line\nprintf 'echo:%s\\n' \"$line\"\nsleep 30\n");
+            var specification = CreateSpecification(
+                scriptPath,
+                TimeSpan.FromSeconds(10),
+                maxCapturedBytes: 1024);
+            var runner = new ExternalProcessRunner();
+
+            await using var session = await runner.StartSessionAsync(specification);
+            string? response;
+            using (var input = new StreamWriter(
+                       session.StandardInput,
+                       new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
+                       bufferSize: 1024,
+                       leaveOpen: true)
+            {
+                AutoFlush = true,
+                NewLine = "\n",
+            })
+            using (var output = new StreamReader(
+                       session.StandardOutput,
+                       Encoding.UTF8,
+                       detectEncodingFromByteOrderMarks: false,
+                       bufferSize: 1024,
+                       leaveOpen: true))
+            {
+                await input.WriteLineAsync("interactive-value");
+                response = await output.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            var firstTermination = session.TerminateAsync();
+            var secondTermination = session.TerminateAsync();
+            await Task.WhenAll(firstTermination, secondTermination);
+
+            Assert.Equal("echo:interactive-value", response);
+        }
+        finally
+        {
+            Directory.Delete(directory, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task RunAsync_PreservesSeparateArgumentsAndCapturesExitCodeAndStreams()
     {
         var directory = CreateTemporaryDirectory();

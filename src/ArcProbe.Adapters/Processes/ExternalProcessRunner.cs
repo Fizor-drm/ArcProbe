@@ -7,7 +7,7 @@ using Microsoft.Win32.SafeHandles;
 
 namespace ArcProbe.Adapters.Processes;
 
-public sealed class ExternalProcessRunner : IExternalProcessRunner
+public sealed class ExternalProcessRunner : IExternalProcessRunner, IExternalProcessSessionFactory
 {
     private const int ReadBufferSize = 8192;
 
@@ -18,7 +18,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         ArgumentNullException.ThrowIfNull(specification);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var startInfo = CreateStartInfo(specification);
+        var startInfo = CreateStartInfo(specification, redirectStandardInput: false);
         using var timeoutSource = new CancellationTokenSource();
         using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -172,12 +172,27 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             standardOutputCapture.Truncated || standardErrorCapture.Truncated);
     }
 
-    private static ProcessStartInfo CreateStartInfo(ProcessSpec specification)
+    public Task<IExternalProcessSession> StartSessionAsync(
+        ProcessSpec specification,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(specification);
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var process = StartContainedProcess(
+            CreateStartInfo(specification, redirectStandardInput: true));
+        return Task.FromResult<IExternalProcessSession>(new ContainedProcessSession(process));
+    }
+
+    private static ProcessStartInfo CreateStartInfo(
+        ProcessSpec specification,
+        bool redirectStandardInput)
     {
         var startInfo = new ProcessStartInfo
         {
             FileName = specification.ExecutablePath,
             UseShellExecute = false,
+            RedirectStandardInput = redirectStandardInput,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true,
@@ -265,6 +280,8 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
 
     private interface IContainedProcess : IDisposable
     {
+        Stream StandardInput { get; }
+
         Stream StandardOutput { get; }
 
         Stream StandardError { get; }
@@ -276,20 +293,78 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         Exception? Terminate();
     }
 
+    private sealed class ContainedProcessSession : IExternalProcessSession
+    {
+        private readonly object _terminationGate = new();
+        private IContainedProcess? _process;
+        private Task? _terminationTask;
+
+        public ContainedProcessSession(IContainedProcess process)
+        {
+            _process = process;
+            StandardInput = process.StandardInput;
+            StandardOutput = process.StandardOutput;
+            StandardError = process.StandardError;
+        }
+
+        public Stream StandardInput { get; }
+
+        public Stream StandardOutput { get; }
+
+        public Stream StandardError { get; }
+
+        public Task TerminateAsync()
+        {
+            lock (_terminationGate)
+            {
+                return _terminationTask ??= TerminateCoreAsync();
+            }
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            return new ValueTask(TerminateAsync());
+        }
+
+        private async Task TerminateCoreAsync()
+        {
+            var process = Interlocked.Exchange(ref _process, null)
+                ?? throw new InvalidOperationException("The process session is unavailable.");
+            var cleanupFailure = process.Terminate();
+            if (cleanupFailure is null)
+            {
+                await WaitForProcessExitAsync(process);
+            }
+
+            process.Dispose();
+            if (cleanupFailure is not null)
+            {
+                ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
+            }
+        }
+    }
+
     private sealed class UnixProcessGroupContainedProcess : IContainedProcess
     {
         private const int SigKill = 9;
         private const int NoSuchProcess = 3;
         private readonly Process _process;
+        private readonly Stream _standardInput;
         private int _processGroupId;
 
-        private UnixProcessGroupContainedProcess(Process process, int processGroupId)
+        private UnixProcessGroupContainedProcess(
+            Process process,
+            int processGroupId,
+            Stream standardInput)
         {
             _process = process;
             _processGroupId = processGroupId;
+            _standardInput = standardInput;
         }
 
         public Stream StandardOutput => _process.StandardOutput.BaseStream;
+
+        public Stream StandardInput => _standardInput;
 
         public Stream StandardError => _process.StandardError.BaseStream;
 
@@ -315,7 +390,10 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                         $"Could not start process '{originalExecutable}'.");
                 }
 
-                return new UnixProcessGroupContainedProcess(process, process.Id);
+                var standardInput = startInfo.RedirectStandardInput
+                    ? process.StandardInput.BaseStream
+                    : Stream.Null;
+                return new UnixProcessGroupContainedProcess(process, process.Id, standardInput);
             }
             catch
             {
@@ -375,22 +453,27 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         private const int PollIntervalMilliseconds = 50;
         private readonly Stream _standardOutput;
         private readonly Stream _standardError;
+        private readonly Stream _standardInput;
         private IntPtr _processHandle;
         private IntPtr _jobHandle;
 
         private WindowsContainedProcess(
             IntPtr jobHandle,
             IntPtr processHandle,
+            Stream standardInput,
             Stream standardOutput,
             Stream standardError)
         {
             _jobHandle = jobHandle;
             _processHandle = processHandle;
+            _standardInput = standardInput;
             _standardOutput = standardOutput;
             _standardError = standardError;
         }
 
         public Stream StandardOutput => _standardOutput;
+
+        public Stream StandardInput => _standardInput;
 
         public Stream StandardError => _standardError;
 
@@ -412,6 +495,8 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         public static WindowsContainedProcess Start(ProcessStartInfo startInfo)
         {
             var jobHandle = IntPtr.Zero;
+            var standardInputRead = IntPtr.Zero;
+            var standardInputWrite = IntPtr.Zero;
             var standardOutputRead = IntPtr.Zero;
             var standardOutputWrite = IntPtr.Zero;
             var standardErrorRead = IntPtr.Zero;
@@ -419,6 +504,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             var nullDevice = IntPtr.Zero;
             var environmentHandle = default(GCHandle);
             var processInformation = default(ProcessInformation);
+            Stream? standardInputStream = null;
             FileStream? standardOutputStream = null;
             FileStream? standardErrorStream = null;
             try
@@ -429,6 +515,39 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                     Length = (uint)Marshal.SizeOf<SecurityAttributes>(),
                     InheritHandle = 1,
                 };
+
+                if (startInfo.RedirectStandardInput)
+                {
+                    if (!NativeMethods.CreatePipe(
+                            out standardInputRead,
+                            out standardInputWrite,
+                            ref securityAttributes,
+                            0))
+                    {
+                        throw new Win32Exception(
+                            Marshal.GetLastPInvokeError(),
+                            "Could not create the standard input pipe.");
+                    }
+
+                    SetHandleNonInheritable(standardInputWrite);
+                }
+                else
+                {
+                    nullDevice = NativeMethods.CreateFile(
+                        "NUL",
+                        GenericRead,
+                        FileShareRead | FileShareWrite,
+                        ref securityAttributes,
+                        OpenExisting,
+                        0,
+                        IntPtr.Zero);
+                    if (nullDevice == new IntPtr(-1))
+                    {
+                        throw new Win32Exception(
+                            Marshal.GetLastPInvokeError(),
+                            "Could not open the NUL input device.");
+                    }
+                }
 
                 if (!NativeMethods.CreatePipe(
                         out standardOutputRead,
@@ -441,7 +560,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                         "Could not create the standard output pipe.");
                 }
 
-                SetReadHandleNonInheritable(standardOutputRead);
+                SetHandleNonInheritable(standardOutputRead);
 
                 if (!NativeMethods.CreatePipe(
                         out standardErrorRead,
@@ -454,21 +573,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                         "Could not create the standard error pipe.");
                 }
 
-                SetReadHandleNonInheritable(standardErrorRead);
-                nullDevice = NativeMethods.CreateFile(
-                    "NUL",
-                    GenericRead,
-                    FileShareRead | FileShareWrite,
-                    ref securityAttributes,
-                    OpenExisting,
-                    0,
-                    IntPtr.Zero);
-                if (nullDevice == new IntPtr(-1))
-                {
-                    throw new Win32Exception(
-                        Marshal.GetLastPInvokeError(),
-                        "Could not open the NUL input device.");
-                }
+                SetHandleNonInheritable(standardErrorRead);
 
                 var environmentBlock = BuildEnvironmentBlock(startInfo.Environment);
                 environmentHandle = GCHandle.Alloc(environmentBlock, GCHandleType.Pinned);
@@ -477,7 +582,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                 {
                     Size = (uint)Marshal.SizeOf<StartupInfo>(),
                     Flags = StartfUseStdHandles | StartfUseShowWindow,
-                    StandardInput = nullDevice,
+                    StandardInput = startInfo.RedirectStandardInput ? standardInputRead : nullDevice,
                     StandardOutput = standardOutputWrite,
                     StandardError = standardErrorWrite,
                 };
@@ -508,6 +613,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                         $"Could not start process '{startInfo.FileName}'.");
                 }
 
+                CloseAndClear(ref standardInputRead);
                 CloseAndClear(ref standardOutputWrite);
                 CloseAndClear(ref standardErrorWrite);
                 CloseAndClear(ref nullDevice);
@@ -534,13 +640,18 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                 }
 
                 CloseAndClear(ref processInformation.ThreadHandle);
+                standardInputStream = startInfo.RedirectStandardInput
+                    ? CreateWriteStream(ref standardInputWrite)
+                    : Stream.Null;
                 standardOutputStream = CreateReadStream(ref standardOutputRead);
                 standardErrorStream = CreateReadStream(ref standardErrorRead);
                 var containedProcess = new WindowsContainedProcess(
                     jobHandle,
                     processInformation.ProcessHandle,
+                    standardInputStream,
                     standardOutputStream,
                     standardErrorStream);
+                standardInputStream = null;
                 standardOutputStream = null;
                 standardErrorStream = null;
                 jobHandle = IntPtr.Zero;
@@ -557,11 +668,14 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                 CloseAndClear(ref standardOutputWrite);
                 CloseAndClear(ref standardErrorWrite);
                 CloseAndClear(ref nullDevice);
+                CloseAndClear(ref standardInputRead);
+                CloseAndClear(ref standardInputWrite);
                 CloseAndClear(ref standardOutputRead);
                 CloseAndClear(ref standardErrorRead);
                 CloseAndClear(ref processInformation.ThreadHandle);
                 CloseAndClear(ref processInformation.ProcessHandle);
                 CloseAndClear(ref jobHandle);
+                standardInputStream?.Dispose();
                 standardOutputStream?.Dispose();
                 standardErrorStream?.Dispose();
             }
@@ -618,6 +732,15 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             Exception? disposeFailure = null;
             try
             {
+                _standardInput.Dispose();
+            }
+            catch (Exception exception)
+            {
+                disposeFailure = exception;
+            }
+
+            try
+            {
                 _standardOutput.Dispose();
             }
             catch (Exception exception)
@@ -668,7 +791,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             return jobHandle;
         }
 
-        private static void SetReadHandleNonInheritable(IntPtr handle)
+        private static void SetHandleNonInheritable(IntPtr handle)
         {
             if (!NativeMethods.SetHandleInformation(handle, HandleFlagInherit, 0))
             {
@@ -802,6 +925,13 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             var safeHandle = new SafeFileHandle(handle, ownsHandle: true);
             handle = IntPtr.Zero;
             return new FileStream(safeHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+        }
+
+        private static FileStream CreateWriteStream(ref IntPtr handle)
+        {
+            var safeHandle = new SafeFileHandle(handle, ownsHandle: true);
+            handle = IntPtr.Zero;
+            return new FileStream(safeHandle, FileAccess.Write, bufferSize: 4096, isAsync: false);
         }
 
         private static Exception? TerminateSuspendedProcess(IntPtr processHandle)

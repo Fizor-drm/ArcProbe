@@ -6,4 +6,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\ArcProbe.Adapters\ArcProbe.Adapters.csproj" />
+  </ItemGroup>
+
 </Project>
