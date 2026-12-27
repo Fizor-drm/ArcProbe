@@ -205,7 +205,8 @@ internal sealed class SyntheticArchiveDirectory : IArchiveDirectory
         if (path.Length == 0 ||
             path[0] == '/' ||
             path[^1] == '/' ||
-            path.Contains('\\', StringComparison.Ordinal))
+            path.Contains('\\', StringComparison.Ordinal) ||
+            IsDriveQualified(path))
         {
             throw Invalid(expectedMagic, location, $"Archive path '{path}' is not a normalized relative path.");
         }
@@ -217,6 +218,11 @@ internal sealed class SyntheticArchiveDirectory : IArchiveDirectory
                 throw Invalid(expectedMagic, location, $"Archive path '{path}' is not a normalized relative path.");
             }
         }
+    }
+
+    private static bool IsDriveQualified(string path)
+    {
+        return path.Length >= 2 && char.IsAsciiLetter(path[0]) && path[1] == ':';
     }
 
     private static ArchiveFormatException Invalid(string expectedMagic, string location, string actual)

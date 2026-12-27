@@ -19,6 +19,13 @@ public sealed class MemorySegment
             throw new ArgumentException("A memory segment must contain at least one byte.", nameof(bytes));
         }
 
+        if ((ulong)fileOffset + (uint)bytes.Length > (ulong)uint.MaxValue + 1)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(fileOffset),
+                "The segment must fit within the 32-bit file-offset space.");
+        }
+
         if ((ulong)virtualAddress.Value + (uint)bytes.Length > (ulong)uint.MaxValue + 1)
         {
             throw new ArgumentOutOfRangeException(
@@ -66,7 +73,7 @@ public sealed class MemorySegment
     internal void Apply(IpsRecord record)
     {
         var relativeOffset = checked((int)(record.FileOffset - FileOffset));
-        record.PayloadSpan.CopyTo(_bytes.AsSpan(relativeOffset, record.PayloadSpan.Length));
+        record.PayloadSpan.CopyTo(_bytes.AsSpan(relativeOffset, record.PayloadLength));
         _patchRecords.Add(record);
     }
 }

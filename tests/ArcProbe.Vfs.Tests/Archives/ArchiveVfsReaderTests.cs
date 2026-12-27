@@ -55,4 +55,20 @@ public sealed class ArchiveVfsReaderTests
         Assert.Equal("L5-ARCHIVE-001", exception.Code);
         Assert.Equal("XPCK", exception.ToDiagnostic().Expected);
     }
+
+    [Theory]
+    [InlineData("C:/escape.bin")]
+    [InlineData("C:../escape.bin")]
+    [InlineData("C:escape.bin")]
+    [InlineData("../escape.bin")]
+    public void ReaderRejectsRootedAndDriveQualifiedPaths(string path)
+    {
+        var archive = new SyntheticArc0Builder()
+            .AddFile(path, [0x01])
+            .Build();
+
+        var exception = Assert.Throws<ArchiveFormatException>(() => new Arc0VfsReader(archive));
+
+        Assert.Equal("L5-ARCHIVE-001", exception.Code);
+    }
 }

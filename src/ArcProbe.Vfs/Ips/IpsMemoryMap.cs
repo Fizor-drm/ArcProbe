@@ -7,6 +7,8 @@ public sealed class IpsMemoryMap
 {
     private readonly IReadOnlyList<MemorySegment> _segments;
     private readonly IReadOnlyList<IpsRecord> _patchRecords;
+    private readonly IReadOnlyList<IpsRecord> _appliedPatchRecords;
+    private readonly IReadOnlyList<IpsRecordApplication> _recordApplications;
     private readonly IReadOnlyList<Diagnostic> _diagnostics;
 
     public IpsMemoryMap(
@@ -24,35 +26,60 @@ public sealed class IpsMemoryMap
             copiedSegments.Add(segment.Copy());
         }
 
+        var patchRecords = new List<IpsRecord>();
         var appliedRecords = new List<IpsRecord>();
+        var recordApplications = new List<IpsRecordApplication>();
         var diagnostics = new List<Diagnostic>();
         foreach (var record in records)
         {
             ArgumentNullException.ThrowIfNull(record);
             if (!record.IsFromPatchFile)
             {
+                recordApplications.Add(new IpsRecordApplication(
+                    record,
+                    IpsRecordApplicationStatus.Rejected,
+                    "IPS-ORIGIN",
+                    "The record is not marked as originating from a patch file."));
                 continue;
             }
 
+            patchRecords.Add(record);
             var target = FindSegmentForFileRange(copiedSegments, record);
             if (target is null)
             {
-                diagnostics.Add(CreateRangeDiagnostic(record));
+                var reason = FormatRangeReason(record);
+                diagnostics.Add(CreateRangeDiagnostic(record, reason));
+                recordApplications.Add(new IpsRecordApplication(
+                    record,
+                    IpsRecordApplicationStatus.Rejected,
+                    "IPS-RANGE",
+                    reason));
                 continue;
             }
 
             target.Apply(record);
             appliedRecords.Add(record);
+            recordApplications.Add(new IpsRecordApplication(
+                record,
+                IpsRecordApplicationStatus.Applied,
+                rejectionCode: null,
+                rejectionReason: null));
         }
 
         _segments = Array.AsReadOnly(copiedSegments.ToArray());
-        _patchRecords = Array.AsReadOnly(appliedRecords.ToArray());
+        _patchRecords = Array.AsReadOnly(patchRecords.ToArray());
+        _appliedPatchRecords = Array.AsReadOnly(appliedRecords.ToArray());
+        _recordApplications = Array.AsReadOnly(recordApplications.ToArray());
         _diagnostics = Array.AsReadOnly(diagnostics.ToArray());
     }
 
     public IReadOnlyList<MemorySegment> Segments => _segments;
 
     public IReadOnlyList<IpsRecord> PatchRecords => _patchRecords;
+
+    public IReadOnlyList<IpsRecord> AppliedPatchRecords => _appliedPatchRecords;
+
+    public IReadOnlyList<IpsRecordApplication> RecordApplications => _recordApplications;
 
     public IReadOnlyList<Diagnostic> Diagnostics => _diagnostics;
 
@@ -97,9 +124,9 @@ public sealed class IpsMemoryMap
     public bool IsPatched(Address3DS virtualAddress)
     {
         var fileOffset = VirtualAddressToFileOffset(virtualAddress);
-        return _patchRecords.Any(record =>
+        return _appliedPatchRecords.Any(record =>
             fileOffset >= record.FileOffset &&
-            (ulong)fileOffset < (ulong)record.FileOffset + (uint)record.Payload.Length);
+            (ulong)fileOffset < (ulong)record.FileOffset + (uint)record.PayloadLength);
     }
 
     private static void ValidateNoOverlap(
@@ -133,7 +160,7 @@ public sealed class IpsMemoryMap
         IReadOnlyList<MemorySegment> segments,
         IpsRecord record)
     {
-        var recordEndExclusive = (ulong)record.FileOffset + (uint)record.Payload.Length;
+        var recordEndExclusive = (ulong)record.FileOffset + (uint)record.PayloadLength;
         return segments.FirstOrDefault(segment =>
             record.FileOffset >= segment.FileOffset &&
             recordEndExclusive <= segment.FileOffsetEndExclusive);
@@ -167,15 +194,20 @@ public sealed class IpsMemoryMap
                    $"Virtual range 0x{virtualAddress:X8} (+{count} bytes) is not mapped.");
     }
 
-    private static Diagnostic CreateRangeDiagnostic(IpsRecord record)
+    private static string FormatRangeReason(IpsRecord record)
     {
-        var endExclusive = (ulong)record.FileOffset + (uint)record.Payload.Length;
+        var endExclusive = (ulong)record.FileOffset + (uint)record.PayloadLength;
+        return $"Record range 0x{record.FileOffset:X8}-0x{endExclusive:X8} (exclusive end) does not fit within one mapped memory segment.";
+    }
+
+    private static Diagnostic CreateRangeDiagnostic(IpsRecord record, string reason)
+    {
         return new Diagnostic(
             "IPS-RANGE",
             DiagnosticSeverity.Error,
             $"ips://code.ips#0x{record.FileOffset:X8}",
             "record within one mapped memory segment",
-            $"0x{record.FileOffset:X8}-0x{endExclusive:X8} (exclusive end)",
+            reason,
             "Trim or relocate the IPS record so its complete payload fits within one mapped segment.");
     }
 }

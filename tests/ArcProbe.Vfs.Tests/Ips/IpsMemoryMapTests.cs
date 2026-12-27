@@ -32,6 +32,7 @@ public sealed class IpsMemoryMapTests
         Assert.Equal(0x04u, map.VirtualAddressToFileOffset(SectionAddress.AddSignedOffset(4)));
 
         var patch = Assert.Single(map.PatchRecords);
+        Assert.Single(map.AppliedPatchRecords);
         Assert.Equal(0x04u, patch.FileOffset);
         Assert.Equal(new byte[] { 0xAA, 0xBB }, patch.Payload.ToArray());
         Assert.True(patch.IsFromPatchFile);
@@ -39,6 +40,10 @@ public sealed class IpsMemoryMapTests
         Assert.True(map.IsPatched(SectionAddress.AddSignedOffset(4)));
         Assert.True(map.IsPatched(SectionAddress.AddSignedOffset(5)));
         Assert.False(map.IsPatched(SectionAddress.AddSignedOffset(6)));
+        var application = Assert.Single(map.RecordApplications);
+        Assert.Equal(IpsRecordApplicationStatus.Applied, application.Status);
+        Assert.Null(application.RejectionCode);
+        Assert.Null(application.RejectionReason);
     }
 
     [Fact]
@@ -58,6 +63,35 @@ public sealed class IpsMemoryMapTests
     }
 
     [Fact]
+    public void SegmentRejectsFileOffsetRangeThatOverflowsUInt32()
+    {
+        var exception = Assert.Throws<ArgumentOutOfRangeException>(() => new MemorySegment(
+            uint.MaxValue,
+            SectionAddress,
+            new byte[2]));
+
+        Assert.Equal("fileOffset", exception.ParamName);
+    }
+
+    [Fact]
+    public void SegmentAcceptsFileRangeEndingAtUInt32ExclusiveBoundary()
+    {
+        var segment = new MemorySegment(
+            uint.MaxValue - 1,
+            Address3DS.FromUInt32(0xFFFFFFFE),
+            new byte[] { 0x11, 0x22 });
+        var map = new IpsMemoryMap([segment], []);
+
+        Assert.Equal(
+            Address3DS.FromUInt32(uint.MaxValue),
+            map.FileOffsetToVirtualAddress(uint.MaxValue));
+        Assert.Equal(
+            uint.MaxValue,
+            map.VirtualAddressToFileOffset(Address3DS.FromUInt32(uint.MaxValue)));
+        Assert.Equal(0x22, map.ReadByte(Address3DS.FromUInt32(uint.MaxValue)));
+    }
+
+    [Fact]
     public void MapRejectsRecordThatWouldCrossSectionBoundaryWithRangeDiagnostic()
     {
         var originalBytes = Enumerable.Range(0, 16).Select(value => (byte)value).ToArray();
@@ -73,6 +107,15 @@ public sealed class IpsMemoryMapTests
         Assert.Equal("IPS-RANGE", diagnostic.Code);
         Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
         Assert.Equal(originalBytes, map.ReadBytes(SectionAddress, originalBytes.Length));
+        Assert.Empty(map.AppliedPatchRecords);
+        Assert.False(map.IsPatched(SectionAddress.AddSignedOffset(15)));
+        var patch = Assert.Single(map.PatchRecords);
+        Assert.Equal(0x0Fu, patch.FileOffset);
+        Assert.Equal(new byte[] { 0xAA, 0xBB }, patch.Payload.ToArray());
+        var application = Assert.Single(map.RecordApplications);
+        Assert.Equal(IpsRecordApplicationStatus.Rejected, application.Status);
+        Assert.Equal("IPS-RANGE", application.RejectionCode);
+        Assert.Contains("0x0000000F", application.RejectionReason);
     }
 
     [Fact]
