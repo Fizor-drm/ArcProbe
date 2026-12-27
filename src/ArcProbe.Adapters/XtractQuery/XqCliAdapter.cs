@@ -148,7 +148,7 @@ public sealed class XqCliAdapter
         cancellationToken.ThrowIfCancellationRequested();
 
         EnsureSuccessfulResult(result);
-        return ParseResult(result);
+        return await ParseResultAsync(result, cancellationToken).ConfigureAwait(false);
     }
 
     private void EnsureSuccessfulResult(ProcessResult result)
@@ -181,7 +181,9 @@ public sealed class XqCliAdapter
         }
     }
 
-    private XtractQueryResult ParseResult(ProcessResult result)
+    private async Task<XtractQueryResult> ParseResultAsync(
+        ProcessResult result,
+        CancellationToken cancellationToken)
     {
         try
         {
@@ -193,8 +195,13 @@ public sealed class XqCliAdapter
 
             json = json.Trim();
             using var document = JsonDocument.Parse(json, DocumentOptions);
-            var context = new NormalizationContext();
-            return Normalize(document.RootElement, result.StandardOutput, context);
+            var context = new NormalizationContext(cancellationToken);
+            return await NormalizeAsync(document.RootElement, result.StandardOutput, context)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception exception) when (exception is JsonException or FormatException or ArgumentException)
         {
@@ -207,12 +214,15 @@ public sealed class XqCliAdapter
         }
     }
 
-    private XtractQueryResult Normalize(
+    private async Task<XtractQueryResult> NormalizeAsync(
         JsonElement root,
         string rawJson,
         NormalizationContext context)
     {
-        var rootProperties = ReadProperties(root, "response", MaximumPropertiesPerObject);
+        await Task.Yield();
+        context.ThrowIfCancellationRequested();
+
+        var rootProperties = ReadProperties(root, "response", MaximumPropertiesPerObject, context);
         if (!TryGetProperty(rootProperties, "functions", out var functionsElement) ||
             functionsElement.ValueKind != JsonValueKind.Array)
         {
@@ -226,6 +236,7 @@ public sealed class XqCliAdapter
 
         foreach (var functionElement in functionsElement.EnumerateArray())
         {
+            context.ThrowIfCancellationRequested();
             context.AddRecord();
             var function = NormalizeFunction(
                 functionElement,
@@ -234,6 +245,7 @@ public sealed class XqCliAdapter
                 constants,
                 sourceLocations);
             functions.Add(function);
+            context.ThrowIfCancellationRequested();
         }
 
         if (TryGetProperty(rootProperties, "calls", out var topLevelCalls))
@@ -245,8 +257,10 @@ public sealed class XqCliAdapter
 
             foreach (var callElement in topLevelCalls.EnumerateArray())
             {
+                context.ThrowIfCancellationRequested();
                 context.AddRecord();
                 calls.Add(NormalizeCall(callElement, callerSubId: null, context, sourceLocations));
+                context.ThrowIfCancellationRequested();
             }
         }
 
@@ -259,8 +273,10 @@ public sealed class XqCliAdapter
 
             foreach (var constantElement in topLevelConstants.EnumerateArray())
             {
+                context.ThrowIfCancellationRequested();
                 context.AddRecord();
                 constants.Add(NormalizeConstant(constantElement, context, sourceLocations));
+                context.ThrowIfCancellationRequested();
             }
         }
 
@@ -278,18 +294,22 @@ public sealed class XqCliAdapter
 
             foreach (var locationElement in rawLocations.Value.EnumerateArray())
             {
+                context.ThrowIfCancellationRequested();
                 context.AddRecord();
-                sourceLocations.Add(NormalizeLocation(locationElement));
+                sourceLocations.Add(NormalizeLocation(locationElement, context));
+                context.ThrowIfCancellationRequested();
             }
         }
 
-        return new XtractQueryResult(
+        var result = new XtractQueryResult(
             functions,
             calls,
             constants,
             sourceLocations,
             rawJson,
             context.Warnings);
+        context.ThrowIfCancellationRequested();
+        return result;
     }
 
     private XtractQueryFunction NormalizeFunction(
@@ -299,15 +319,17 @@ public sealed class XqCliAdapter
         List<XtractQueryConstant> constants,
         List<XtractQuerySourceLocation> sourceLocations)
     {
-        var properties = ReadProperties(element, "function", MaximumPropertiesPerObject);
+        context.ThrowIfCancellationRequested();
+        var properties = ReadProperties(element, "function", MaximumPropertiesPerObject, context);
         var subIdElement = GetSingleAlias(properties, ["subId", "id"], required: false, "function identifier") ??
             GetSingleAlias(properties, ["name"], required: true, "function identifier");
+        context.ThrowIfCancellationRequested();
         var subId = ReadRequiredString(
             subIdElement!.Value,
             "function identifier");
         var name = ResolveName(subId, context);
-        var arguments = ReadArguments(properties);
-        var sourceLocation = ReadOptionalLocation(properties, sourceLocations);
+        var arguments = ReadArguments(properties, context);
+        var sourceLocation = ReadOptionalLocation(properties, sourceLocations, context);
 
         if (TryGetProperty(properties, "calls", out var nestedCalls))
         {
@@ -318,8 +340,10 @@ public sealed class XqCliAdapter
 
             foreach (var callElement in nestedCalls.EnumerateArray())
             {
+                context.ThrowIfCancellationRequested();
                 context.AddRecord();
                 calls.Add(NormalizeCall(callElement, subId, context, sourceLocations));
+                context.ThrowIfCancellationRequested();
             }
         }
 
@@ -332,16 +356,22 @@ public sealed class XqCliAdapter
 
             foreach (var constantElement in nestedConstants.EnumerateArray())
             {
+                context.ThrowIfCancellationRequested();
                 context.AddRecord();
                 constants.Add(NormalizeConstant(constantElement, context, sourceLocations));
+                context.ThrowIfCancellationRequested();
             }
         }
 
+        context.ThrowIfCancellationRequested();
         return new XtractQueryFunction(subId, name, arguments, sourceLocation);
     }
 
-    private IReadOnlyList<string> ReadArguments(List<JsonProperty> functionProperties)
+    private IReadOnlyList<string> ReadArguments(
+        List<JsonProperty> functionProperties,
+        NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         var argumentsAlias = GetSingleAlias(
             functionProperties,
             ["arguments", "args"],
@@ -361,6 +391,7 @@ public sealed class XqCliAdapter
         var arguments = new List<string>();
         foreach (var argumentElement in argumentsElement.EnumerateArray())
         {
+            context.ThrowIfCancellationRequested();
             if (arguments.Count >= MaximumArgumentsPerFunction)
             {
                 throw new FormatException("A function has too many arguments.");
@@ -377,12 +408,13 @@ public sealed class XqCliAdapter
                 throw new FormatException("An argument must be a string or an object with a string name or value.");
             }
 
-            var properties = ReadProperties(argumentElement, "argument", MaximumPropertiesPerObject);
+            var properties = ReadProperties(argumentElement, "argument", MaximumPropertiesPerObject, context);
             arguments.Add(ReadRequiredString(
                 GetSingleAlias(properties, ["name", "value"], required: true, "argument name")!.Value,
                 "argument name"));
         }
 
+        context.ThrowIfCancellationRequested();
         return arguments;
     }
 
@@ -392,6 +424,7 @@ public sealed class XqCliAdapter
         NormalizationContext context,
         List<XtractQuerySourceLocation> sourceLocations)
     {
+        context.ThrowIfCancellationRequested();
         if (element.ValueKind == JsonValueKind.String)
         {
             if (callerSubId is null)
@@ -400,15 +433,18 @@ public sealed class XqCliAdapter
             }
 
             var stringTarget = ReadRequiredString(element, "call target");
-            return new XtractQueryCall(
+            var stringCall = new XtractQueryCall(
                 callerSubId,
                 ResolveName(callerSubId, context),
                 stringTarget,
                 ResolveName(stringTarget, context),
                 sourceLocation: null);
+            context.ThrowIfCancellationRequested();
+            return stringCall;
         }
 
-        var properties = ReadProperties(element, "call", MaximumPropertiesPerObject);
+        var properties = ReadProperties(element, "call", MaximumPropertiesPerObject, context);
+        context.ThrowIfCancellationRequested();
         var targetSubId = ReadRequiredString(
             GetSingleAlias(
                 properties,
@@ -438,13 +474,15 @@ public sealed class XqCliAdapter
             throw new FormatException("A call must identify its caller.");
         }
 
-        var sourceLocation = ReadOptionalLocation(properties, sourceLocations);
-        return new XtractQueryCall(
+        var sourceLocation = ReadOptionalLocation(properties, sourceLocations, context);
+        var call = new XtractQueryCall(
             normalizedCaller,
             ResolveName(normalizedCaller, context),
             targetSubId,
             ResolveName(targetSubId, context),
             sourceLocation);
+        context.ThrowIfCancellationRequested();
+        return call;
     }
 
     private XtractQueryConstant NormalizeConstant(
@@ -452,15 +490,17 @@ public sealed class XqCliAdapter
         NormalizationContext context,
         List<XtractQuerySourceLocation> sourceLocations)
     {
+        context.ThrowIfCancellationRequested();
         if (element.ValueKind != JsonValueKind.Object)
         {
             return CreateConstant(
                 name: null,
                 element,
-                sourceLocation: null);
+                sourceLocation: null,
+                context);
         }
 
-        var properties = ReadProperties(element, "constant", MaximumPropertiesPerObject);
+        var properties = ReadProperties(element, "constant", MaximumPropertiesPerObject, context);
         if (!TryGetProperty(properties, "value", out var valueElement))
         {
             throw new FormatException("A constant object must contain a 'value' property.");
@@ -472,15 +512,17 @@ public sealed class XqCliAdapter
             name = ReadRequiredString(nameElement, "constant name");
         }
 
-        var sourceLocation = ReadOptionalLocation(properties, sourceLocations);
-        return CreateConstant(name, valueElement, sourceLocation);
+        var sourceLocation = ReadOptionalLocation(properties, sourceLocations, context);
+        return CreateConstant(name, valueElement, sourceLocation, context);
     }
 
     private static XtractQueryConstant CreateConstant(
         string? name,
         JsonElement valueElement,
-        XtractQuerySourceLocation? sourceLocation)
+        XtractQuerySourceLocation? sourceLocation,
+        NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         var rawValue = valueElement.GetRawText();
         var (value, kind) = valueElement.ValueKind switch
         {
@@ -492,13 +534,16 @@ public sealed class XqCliAdapter
             _ => throw new FormatException("A constant value must be a JSON primitive."),
         };
 
+        context.ThrowIfCancellationRequested();
         return new XtractQueryConstant(name, value, rawValue, kind, sourceLocation);
     }
 
     private static XtractQuerySourceLocation? ReadOptionalLocation(
         List<JsonProperty> properties,
-        List<XtractQuerySourceLocation> sourceLocations)
+        List<XtractQuerySourceLocation> sourceLocations,
+        NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         var locationElement = GetSingleAlias(
             properties,
             ["source", "sourceLocation", "location"],
@@ -509,13 +554,17 @@ public sealed class XqCliAdapter
             return null;
         }
 
-        var location = NormalizeLocation(locationElement.Value);
+        var location = NormalizeLocation(locationElement.Value, context);
         sourceLocations.Add(location);
+        context.ThrowIfCancellationRequested();
         return location;
     }
 
-    private static XtractQuerySourceLocation NormalizeLocation(JsonElement element)
+    private static XtractQuerySourceLocation NormalizeLocation(
+        JsonElement element,
+        NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         var rawJson = element.GetRawText();
         if (element.ValueKind == JsonValueKind.String)
         {
@@ -528,7 +577,7 @@ public sealed class XqCliAdapter
                 rawJson);
         }
 
-        var properties = ReadProperties(element, "source location", MaximumPropertiesPerObject);
+        var properties = ReadProperties(element, "source location", MaximumPropertiesPerObject, context);
         var filePathElement = GetSingleAlias(properties, ["file", "path"], required: false, "source file");
         string? filePath = null;
         if (filePathElement is not null && filePathElement.Value.ValueKind != JsonValueKind.Null)
@@ -536,17 +585,20 @@ public sealed class XqCliAdapter
             filePath = ReadRequiredString(filePathElement.Value, "source file");
         }
 
-        var line = ReadOptionalPosition(properties, ["line", "startLine"]);
-        var column = ReadOptionalPosition(properties, ["column", "startColumn"]);
-        var endLine = ReadOptionalPosition(properties, ["endLine"]);
-        var endColumn = ReadOptionalPosition(properties, ["endColumn"]);
+        var line = ReadOptionalPosition(properties, ["line", "startLine"], context);
+        var column = ReadOptionalPosition(properties, ["column", "startColumn"], context);
+        var endLine = ReadOptionalPosition(properties, ["endLine"], context);
+        var endColumn = ReadOptionalPosition(properties, ["endColumn"], context);
+        context.ThrowIfCancellationRequested();
         return new XtractQuerySourceLocation(filePath, line, column, endLine, endColumn, rawJson);
     }
 
     private static int? ReadOptionalPosition(
         List<JsonProperty> properties,
-        IReadOnlyList<string> aliases)
+        IReadOnlyList<string> aliases,
+        NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         var element = GetSingleAlias(properties, aliases, required: false, "source position");
         if (element is null || element.Value.ValueKind == JsonValueKind.Null)
         {
@@ -568,20 +620,25 @@ public sealed class XqCliAdapter
 
     private string ResolveName(string subId, NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         var resolution = _methodMappings.ResolveWithDiagnostic(subId);
+        context.ThrowIfCancellationRequested();
         if (resolution.Warning is not null && context.WarnedSubIds.Add(subId))
         {
             context.Warnings.Add(resolution.Warning);
         }
 
+        context.ThrowIfCancellationRequested();
         return resolution.MethodName;
     }
 
     private static List<JsonProperty> ReadProperties(
         JsonElement element,
         string description,
-        int maximumProperties)
+        int maximumProperties,
+        NormalizationContext context)
     {
+        context.ThrowIfCancellationRequested();
         if (element.ValueKind != JsonValueKind.Object)
         {
             throw new FormatException($"The {description} must be a JSON object.");
@@ -591,6 +648,7 @@ public sealed class XqCliAdapter
         var names = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in element.EnumerateObject())
         {
+            context.ThrowIfCancellationRequested();
             if (properties.Count >= maximumProperties)
             {
                 throw new FormatException($"The {description} has too many properties.");
@@ -706,17 +764,30 @@ public sealed class XqCliAdapter
     {
         private int _recordCount;
 
+        public NormalizationContext(CancellationToken cancellationToken)
+        {
+            CancellationToken = cancellationToken;
+        }
+
+        public CancellationToken CancellationToken { get; }
+
         public List<Diagnostic> Warnings { get; } = [];
 
         public HashSet<string> WarnedSubIds { get; } = new(StringComparer.Ordinal);
 
         public void AddRecord()
         {
+            ThrowIfCancellationRequested();
             _recordCount++;
             if (_recordCount > MaximumNormalizedRecords)
             {
                 throw new FormatException("The XtractQuery response contains too many records.");
             }
+        }
+
+        public void ThrowIfCancellationRequested()
+        {
+            CancellationToken.ThrowIfCancellationRequested();
         }
     }
 }

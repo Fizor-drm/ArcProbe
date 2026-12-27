@@ -108,6 +108,24 @@ public sealed class XqCliAdapterTests
     }
 
     [Fact]
+    public async Task DecompileAsync_ReturnsTypedMalformedJsonErrorForMalformedLocation()
+    {
+        const string output = """
+            {"functions":[{"subId":"sub15470","source":{"file":"menu.xq","line":"twelve"}}]}
+            """;
+        var adapter = new XqCliAdapter(
+            ExecutablePath,
+            new FakeExternalProcessRunner(CreateResult(output)));
+
+        var exception = await Assert.ThrowsAsync<XqCliAdapterException>(
+            () => adapter.DecompileAsync(XqPath, CancellationToken.None));
+
+        Assert.Equal(XqCliAdapterFailureKind.MalformedJson, exception.FailureKind);
+        Assert.IsType<FormatException>(exception.InnerException);
+        Assert.Contains("source position", exception.InnerException?.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task DecompileAsync_PreservesTopLevelRawLocationsAndAcceptsArgumentAliases()
     {
         const string output = """
@@ -128,9 +146,95 @@ public sealed class XqCliAdapterTests
         Assert.Equal("sub15470", function.SubId);
         Assert.Equal("sub15470", function.Name);
         Assert.Equal(["a", "b"], function.Arguments);
-        var location = Assert.Single(result.RawSourceLocations);
+        var location = Assert.Single(result.SourceLocations);
         Assert.Equal("menu.xq:4:2", location.FilePath);
         Assert.Equal("\"menu.xq:4:2\"", location.RawJson);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_ProducesCanonicalNormalizedCollectionsIndependentOfJsonOrder()
+    {
+        const string firstOutput = """
+            {
+              "functions": [
+                {
+                  "subId": "sub200",
+                  "arguments": ["second"],
+                  "source": {"file": "b.xq", "line": 2, "column": 1}
+                },
+                {
+                  "subId": "sub100",
+                  "arguments": ["first"],
+                  "source": {"file": "a.xq", "line": 1, "column": 1}
+                }
+              ],
+              "calls": [
+                {"callerSubId": "sub100", "targetSubId": "sub999"},
+                {"callerSubId": "sub200", "targetSubId": "sub300"}
+              ],
+              "constants": [
+                {"name": "zeta", "value": 2},
+                {"name": "alpha", "value": 1}
+              ],
+              "rawSourceLocations": [
+                {"file": "z.xq", "line": 1, "column": 1},
+                {"file": "a.xq", "line": 1, "column": 1}
+              ]
+            }
+            """;
+        const string secondOutput = """
+            {
+              "functions": [
+                {
+                  "subId": "sub100",
+                  "arguments": ["first"],
+                  "source": {"file": "a.xq", "line": 1, "column": 1}
+                },
+                {
+                  "subId": "sub200",
+                  "arguments": ["second"],
+                  "source": {"file": "b.xq", "line": 2, "column": 1}
+                }
+              ],
+              "calls": [
+                {"callerSubId": "sub200", "targetSubId": "sub300"},
+                {"callerSubId": "sub100", "targetSubId": "sub999"}
+              ],
+              "constants": [
+                {"name": "alpha", "value": 1},
+                {"name": "zeta", "value": 2}
+              ],
+              "rawSourceLocations": [
+                {"file": "a.xq", "line": 1, "column": 1},
+                {"file": "z.xq", "line": 1, "column": 1}
+              ]
+            }
+            """;
+        var firstAdapter = new XqCliAdapter(
+            ExecutablePath,
+            new FakeExternalProcessRunner(CreateResult(firstOutput)));
+        var secondAdapter = new XqCliAdapter(
+            ExecutablePath,
+            new FakeExternalProcessRunner(CreateResult(secondOutput)));
+
+        var first = await firstAdapter.DecompileAsync(XqPath, CancellationToken.None);
+        var second = await secondAdapter.DecompileAsync(XqPath, CancellationToken.None);
+
+        Assert.Equal(ProjectFunctions(first), ProjectFunctions(second));
+        Assert.Equal(first.Calls, second.Calls);
+        Assert.Equal(first.Constants, second.Constants);
+        Assert.Equal(first.SourceLocations, second.SourceLocations);
+        Assert.Equal(first.Warnings, second.Warnings);
+        Assert.Equal(["sub100", "sub200"], first.Functions.Select(function => function.SubId));
+        Assert.Equal(["alpha", "zeta"], first.Constants.Select(constant => constant.Name));
+        Assert.Equal(
+            ["a.xq", "a.xq", "b.xq", "z.xq"],
+            first.SourceLocations.Select(location => location.FilePath));
+        Assert.Equal(
+            ["sub100", "sub200", "sub300", "sub999"],
+            first.Warnings.Select(warning => warning.Actual));
+        Assert.Equal(firstOutput, first.RawJson);
+        Assert.Equal(secondOutput, second.RawJson);
     }
 
     [Fact]
@@ -220,21 +324,56 @@ public sealed class XqCliAdapterTests
         Assert.Empty(runner.Specifications);
     }
 
+    [Fact]
+    public async Task DecompileAsync_ObservesCancellationAfterProcessReturnsDuringNormalization()
+    {
+        using var source = new CancellationTokenSource();
+        var functions = string.Join(
+            ",",
+            Enumerable.Range(0, 40_000).Select(index => $"{{\"subId\":\"sub{index:D5}\"}}"));
+        var output = $"{{\"functions\":[{functions}]}}";
+        var runner = new FakeExternalProcessRunner(
+            CreateResult(output),
+            () => source.CancelAfter(TimeSpan.FromMilliseconds(10)));
+        var adapter = new XqCliAdapter(ExecutablePath, runner);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => adapter.DecompileAsync(XqPath, source.Token));
+
+        Assert.True(runner.ProcessReturned);
+        Assert.True(source.IsCancellationRequested);
+    }
+
     private static ProcessResult CreateResult(string standardOutput)
     {
         return new ProcessResult(0, standardOutput, string.Empty, TimeSpan.FromMilliseconds(5), false);
     }
 
+    private static (string SubId, string Name, string Arguments, XtractQuerySourceLocation? Location)[] ProjectFunctions(
+        XtractQueryResult result)
+    {
+        return result.Functions.Select(function =>
+            (
+                function.SubId,
+                function.Name,
+                string.Join('\u001F', function.Arguments),
+                function.SourceLocation)).ToArray();
+    }
+
     private sealed class FakeExternalProcessRunner : IExternalProcessRunner
     {
         private readonly ProcessResult _result;
+        private readonly Action? _onRun;
 
-        public FakeExternalProcessRunner(ProcessResult result)
+        public FakeExternalProcessRunner(ProcessResult result, Action? onRun = null)
         {
             _result = result;
+            _onRun = onRun;
         }
 
         public List<ProcessSpec> Specifications { get; } = [];
+
+        public bool ProcessReturned { get; private set; }
 
         public Task<ProcessResult> RunAsync(
             ProcessSpec specification,
@@ -242,6 +381,8 @@ public sealed class XqCliAdapterTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             Specifications.Add(specification);
+            _onRun?.Invoke();
+            ProcessReturned = true;
             return Task.FromResult(_result);
         }
     }
