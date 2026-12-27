@@ -13,6 +13,8 @@ namespace ArcProbe.Application.UseCases;
 
 public sealed class TraceMenuIconSourceUseCase
 {
+    public const string MissingTextureCode = "L5-UI-TRACE-001";
+
     private const string Operation = "UI icon trace";
 
     private readonly IWorkspaceLoader _workspaceLoader;
@@ -220,10 +222,13 @@ public sealed class TraceMenuIconSourceUseCase
         var textureAsset = FindTextureAsset(assets, textureIdentity);
         if (textureAsset is null)
         {
-            diagnostics.Add(UseCaseDiagnostics.Map(
-                new FileNotFoundException(
-                    $"The IMGC texture '{textureIdentity.CanonicalName}' is not present in the workspace."),
-                Operation));
+            diagnostics.Add(new Diagnostic(
+                MissingTextureCode,
+                DiagnosticSeverity.Error,
+                $"texture:{textureIdentity.CanonicalName}",
+                "The requested IMGC texture is present in the workspace",
+                $"The IMGC texture '{textureIdentity.CanonicalName}' is not present in the workspace.",
+                "Check the texture name and refresh the workspace UI assets before retrying."));
             return;
         }
 

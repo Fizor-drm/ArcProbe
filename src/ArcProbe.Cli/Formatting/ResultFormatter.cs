@@ -5,6 +5,8 @@ using System.Text.Json.Serialization;
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
+using ArcProbe.Domain.Ui;
+using ArcProbe.Domain.Xref;
 using ArcProbe.Xref.Queries;
 
 namespace ArcProbe.Cli.Formatting;
@@ -66,6 +68,24 @@ public sealed class ResultFormatter
             OutputFormat.Json => JsonSerializer.Serialize(ToProbeJson(result), JsonOptions),
             OutputFormat.Table => FormatProbeTable(result),
             OutputFormat.Markdown => FormatProbeMarkdown(result),
+            _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported output format."),
+        };
+    }
+
+    public string Format(
+        UiTraceResult result,
+        OutputFormat format,
+        string? comparisonPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+
+        return format switch
+        {
+            OutputFormat.Json => JsonSerializer.Serialize(
+                ToUiTraceJson(result, comparisonPath),
+                JsonOptions),
+            OutputFormat.Table => FormatUiTraceTable(result, comparisonPath),
+            OutputFormat.Markdown => FormatUiTraceMarkdown(result, comparisonPath),
             _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported output format."),
         };
     }
@@ -482,6 +502,164 @@ public sealed class ResultFormatter
         return builder.ToString().TrimEnd();
     }
 
+    private static string FormatUiTraceTable(UiTraceResult result, string? comparisonPath)
+    {
+        var builder = new StringBuilder();
+        builder.Append("TEXTURE: ").AppendLine(result.RequestedTextureName);
+        builder.Append("CELL: ").AppendLine(FormatOptionalCell(result.RequestedCell));
+        builder.Append("COMPARISON: ").AppendLine(
+            string.IsNullOrWhiteSpace(comparisonPath) ? "(none)" : comparisonPath);
+        builder.Append("LAYOUTS: ")
+            .AppendLine(result.Layouts.Count.ToString(CultureInfo.InvariantCulture));
+        if (result.Layouts.Count > 0)
+        {
+            AppendTable(
+                builder,
+                [
+                    "LayoutUri",
+                    "TextureName",
+                    "TextureCrc32",
+                    "MinU",
+                    "MinV",
+                    "MaxU",
+                    "MaxV",
+                    "CellX",
+                    "CellY",
+                    "SlotIndex",
+                ],
+                result.Layouts.Select(layout => new[]
+                {
+                    layout.LayoutUri,
+                    layout.TextureName,
+                    FormatCrc32(layout.TextureCrc32.Value),
+                    FormatFloat(layout.UvRectangle.MinU),
+                    FormatFloat(layout.UvRectangle.MinV),
+                    FormatFloat(layout.UvRectangle.MaxU),
+                    FormatFloat(layout.UvRectangle.MaxV),
+                    layout.CellCoordinate.X.ToString(CultureInfo.InvariantCulture),
+                    layout.CellCoordinate.Y.ToString(CultureInfo.InvariantCulture),
+                    layout.SlotIndex.ToString(CultureInfo.InvariantCulture),
+                }));
+        }
+
+        builder.Append("SCRIPTS: ")
+            .AppendLine(result.ScriptCalls.Count.ToString(CultureInfo.InvariantCulture));
+        if (result.ScriptCalls.Count > 0)
+        {
+            AppendTable(
+                builder,
+                ["ScriptUri", "Caller", "Callee", "SourceLine", "Arguments"],
+                result.ScriptCalls.Select(call => new[]
+                {
+                    call.ScriptUri,
+                    call.Caller,
+                    call.Callee,
+                    call.SourceLine?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                    FormatArguments(call.Arguments),
+                }));
+        }
+
+        builder.AppendLine();
+        AppendDiagnosticTableBody(builder, result.Diagnostics);
+        return builder.ToString().TrimEnd();
+    }
+
+    private static string FormatUiTraceMarkdown(UiTraceResult result, string? comparisonPath)
+    {
+        var builder = new StringBuilder();
+        builder.Append("# ArcProbe ui-trace: ")
+            .AppendLine(MarkdownValue(result.RequestedTextureName));
+        builder.AppendLine();
+        builder.Append("- Texture: ").AppendLine(MarkdownValue(result.RequestedTextureName));
+        builder.Append("- Cell: ").AppendLine(FormatOptionalCell(result.RequestedCell));
+        builder.Append("- Comparison: ")
+            .AppendLine(string.IsNullOrWhiteSpace(comparisonPath)
+                ? "(none)"
+                : MarkdownValue(comparisonPath));
+        builder.AppendLine();
+        builder.AppendLine("## Layouts");
+        builder.AppendLine();
+        if (result.Layouts.Count == 0)
+        {
+            builder.AppendLine("No layouts.");
+        }
+        else
+        {
+            AppendMarkdownTable(
+                builder,
+                [
+                    "Layout URI",
+                    "Texture name",
+                    "Texture CRC32",
+                    "Min U",
+                    "Min V",
+                    "Max U",
+                    "Max V",
+                    "Cell X",
+                    "Cell Y",
+                    "Slot index",
+                ],
+                result.Layouts.Select(layout => new[]
+                {
+                    layout.LayoutUri,
+                    layout.TextureName,
+                    FormatCrc32(layout.TextureCrc32.Value),
+                    FormatFloat(layout.UvRectangle.MinU),
+                    FormatFloat(layout.UvRectangle.MinV),
+                    FormatFloat(layout.UvRectangle.MaxU),
+                    FormatFloat(layout.UvRectangle.MaxV),
+                    layout.CellCoordinate.X.ToString(CultureInfo.InvariantCulture),
+                    layout.CellCoordinate.Y.ToString(CultureInfo.InvariantCulture),
+                    layout.SlotIndex.ToString(CultureInfo.InvariantCulture),
+                }));
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("## Scripts");
+        builder.AppendLine();
+        if (result.ScriptCalls.Count == 0)
+        {
+            builder.AppendLine("No scripts.");
+        }
+        else
+        {
+            AppendMarkdownTable(
+                builder,
+                ["Script URI", "Caller", "Callee", "Source line", "Arguments"],
+                result.ScriptCalls.Select(call => new[]
+                {
+                    call.ScriptUri,
+                    call.Caller,
+                    call.Callee,
+                    call.SourceLine?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
+                    FormatArguments(call.Arguments),
+                }));
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("## Diagnostics");
+        builder.AppendLine();
+        if (result.Diagnostics.Count == 0)
+        {
+            builder.Append("No diagnostics.");
+            return builder.ToString();
+        }
+
+        AppendMarkdownTable(
+            builder,
+            ["Code", "Severity", "Location", "Expected", "Actual", "Remediation"],
+            result.Diagnostics.Select(diagnostic => new[]
+            {
+                diagnostic.Code,
+                diagnostic.Severity.ToString().ToUpperInvariant(),
+                diagnostic.Location,
+                diagnostic.Expected,
+                diagnostic.Actual,
+                diagnostic.RemediationHint,
+            }));
+        return builder.ToString().TrimEnd();
+    }
+
     private static void AppendDiagnosticTableBody(
         StringBuilder builder,
         IReadOnlyList<Diagnostic> diagnostics)
@@ -598,6 +776,69 @@ public sealed class ResultFormatter
             }),
             diagnostics = result.Diagnostics,
         };
+
+    private static object ToUiTraceJson(UiTraceResult result, string? comparisonPath) =>
+        new
+        {
+            textureName = result.RequestedTextureName,
+            requestedCell = result.RequestedCell is null
+                ? null
+                : new
+                {
+                    x = result.RequestedCell.Value.X,
+                    y = result.RequestedCell.Value.Y,
+                },
+            layouts = result.Layouts.Select(layout => new
+            {
+                layoutUri = layout.LayoutUri,
+                textureName = layout.TextureName,
+                textureCrc32 = FormatCrc32(layout.TextureCrc32.Value),
+                uvRectangle = new
+                {
+                    minU = layout.UvRectangle.MinU,
+                    minV = layout.UvRectangle.MinV,
+                    maxU = layout.UvRectangle.MaxU,
+                    maxV = layout.UvRectangle.MaxV,
+                },
+                cell = new
+                {
+                    x = layout.CellCoordinate.X,
+                    y = layout.CellCoordinate.Y,
+                },
+                slotIndex = layout.SlotIndex,
+            }),
+            scripts = result.ScriptCalls.Select(call => new
+            {
+                scriptUri = call.ScriptUri,
+                caller = call.Caller,
+                callee = call.Callee,
+                sourceLine = call.SourceLine,
+                arguments = call.Arguments,
+            }),
+            diagnostics = result.Diagnostics,
+            comparison = string.IsNullOrWhiteSpace(comparisonPath)
+                ? null
+                : new
+                {
+                    independentPath = comparisonPath,
+                },
+        };
+
+    private static string FormatOptionalCell(CellCoordinate? cell) =>
+        cell is null
+            ? "(all)"
+            : string.Create(
+                CultureInfo.InvariantCulture,
+                $"{cell.Value.X},{cell.Value.Y}");
+
+    private static string FormatCrc32(uint crc32) =>
+        string.Create(CultureInfo.InvariantCulture, $"0x{crc32:X8}");
+
+    private static string FormatFloat(float value) =>
+        value.ToString("R", CultureInfo.InvariantCulture);
+
+    private static string FormatArguments(IReadOnlyList<string>? arguments) =>
+        arguments is null ? string.Empty : string.Join(", ", arguments);
 
     private static string FormatAddress(Address3DS address) =>
         $"0x{address.ToUInt32():X8}";

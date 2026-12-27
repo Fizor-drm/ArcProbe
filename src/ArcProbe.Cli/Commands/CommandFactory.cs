@@ -2,11 +2,13 @@ using System.CommandLine;
 using System.CommandLine.Invocation;
 using System.Globalization;
 using ArcProbe.Application.Composition;
+using ArcProbe.Application.Requests;
 using ArcProbe.Application.UseCases;
 using ArcProbe.Cli.Formatting;
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
+using ArcProbe.Domain.Ui;
 
 namespace ArcProbe.Cli.Commands;
 
@@ -36,6 +38,7 @@ public static class CommandFactory
 
         root.AddCommand(CreateLintCommand(servicesFactory, profileOption, formatter));
         root.AddCommand(CreateXrefCommand(servicesFactory, profileOption, formatter));
+        root.AddCommand(CreateUiTraceCommand(servicesFactory, profileOption, formatter));
         root.AddCommand(CreateStaticCommand(servicesFactory, profileOption, formatter));
         root.AddCommand(CreateProbeCommand(servicesFactory, profileOption, formatter));
         return root;
@@ -162,6 +165,116 @@ public static class CommandFactory
         });
 
         return xrefCommand;
+    }
+
+    private static Command CreateUiTraceCommand(
+        Func<string, CancellationToken, Task<ApplicationServices>> servicesFactory,
+        Option<string> profileOption,
+        ResultFormatter formatter)
+    {
+        var command = new Command("ui-trace", "Trace UI layouts and scripts that reference a texture.");
+        var textureOption = new Option<string>(
+            "--texture",
+            "Texture name or CRC32 to trace.");
+        var cellXOption = new Option<string>(
+            "--cell-x",
+            "Optional non-negative atlas cell X coordinate.");
+        var cellYOption = new Option<string>(
+            "--cell-y",
+            "Optional non-negative atlas cell Y coordinate.");
+        var compareIndependentOption = new Option<string>(
+            "--compare-independent",
+            "Optional independent IMGC texture used as a format and resolution baseline.");
+        var formatOption = CreateFormatOption();
+        command.AddOption(textureOption);
+        command.AddOption(cellXOption);
+        command.AddOption(cellYOption);
+        command.AddOption(compareIndependentOption);
+        command.AddOption(formatOption);
+
+        command.SetHandler(async context =>
+        {
+            if (!TryGetFormat(context, formatOption, out var format))
+            {
+                WriteUsageError(
+                    context,
+                    OutputFormat.Table,
+                    "--format",
+                    context.ParseResult.GetValueForOption(formatOption),
+                    "Use json, table, or md.");
+                return;
+            }
+
+            var texture = context.ParseResult.GetValueForOption(textureOption);
+            if (texture is null)
+            {
+                WriteUsageError(context, format, "--texture", null, "The --texture option is required.");
+                return;
+            }
+
+            var cellXValue = context.ParseResult.GetValueForOption(cellXOption);
+            var cellYValue = context.ParseResult.GetValueForOption(cellYOption);
+            if ((cellXValue is null) != (cellYValue is null))
+            {
+                WriteUsageError(
+                    context,
+                    format,
+                    "--cell-x/--cell-y",
+                    cellXValue is null ? "--cell-y only" : "--cell-x only",
+                    "Supply both cell coordinates together or omit both.",
+                    ExitCode.EnvironmentError);
+                return;
+            }
+
+            int? cellX = null;
+            int? cellY = null;
+            if (cellXValue is not null)
+            {
+                if (!int.TryParse(
+                        cellXValue,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out var parsedCellX) ||
+                    !int.TryParse(
+                        cellYValue,
+                        NumberStyles.Integer,
+                        CultureInfo.InvariantCulture,
+                        out var parsedCellY))
+                {
+                    WriteUsageError(
+                        context,
+                        format,
+                        "--cell-x/--cell-y",
+                        $"{cellXValue},{cellYValue}",
+                        "Provide both cell coordinates as 32-bit integers.",
+                        ExitCode.EnvironmentError);
+                    return;
+                }
+
+                cellX = parsedCellX;
+                cellY = parsedCellY;
+            }
+
+            var comparisonPath = context.ParseResult.GetValueForOption(compareIndependentOption);
+            var profile = GetProfilePath(context, profileOption);
+            await ExecuteAsync(context, format, async cancellationToken =>
+            {
+                var services = await servicesFactory(profile, cancellationToken);
+                var request = new UiTraceRequest(
+                    profile,
+                    texture,
+                    cellX,
+                    cellY,
+                    comparisonPath);
+                var result = await services.TraceMenuIconSource.ExecuteAsync(
+                    request,
+                    cancellationToken);
+                WriteResult(context, formatter.Format(result, format, request.CompareIndependentPath));
+                return GetUiTraceExitCode(result);
+            });
+        });
+
+        return command;
     }
 
     private static Command CreateStaticCommand(
@@ -395,7 +508,8 @@ public static class CommandFactory
         OutputFormat format,
         string location,
         string? actual,
-        string remediation)
+        string remediation,
+        ExitCode exitCode = ExitCode.ValidationError)
     {
         var diagnostic = new Diagnostic(
             UsageErrorCode,
@@ -406,7 +520,7 @@ public static class CommandFactory
             remediation);
         var result = DiagnosticResult.From(TimeSpan.Zero, [diagnostic]);
         WriteResult(context, new ResultFormatter().Format(result, format));
-        context.ExitCode = (int)ExitCode.ValidationError;
+        context.ExitCode = (int)exitCode;
     }
 
     private static void WriteResult(InvocationContext context, string output) =>
@@ -434,6 +548,18 @@ public static class CommandFactory
         return result.Diagnostics.Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error)
             ? ExitCode.ValidationError
             : ExitCode.Success;
+    }
+
+    private static ExitCode GetUiTraceExitCode(UiTraceResult result)
+    {
+        if (!result.Diagnostics.Any(diagnostic => diagnostic.Severity == DiagnosticSeverity.Error))
+        {
+            return ExitCode.Success;
+        }
+
+        return result.Diagnostics.Any(IsEnvironmentDiagnostic)
+            ? ExitCode.EnvironmentError
+            : ExitCode.ValidationError;
     }
 
     private static bool IsEnvironmentDiagnostic(Diagnostic diagnostic)
