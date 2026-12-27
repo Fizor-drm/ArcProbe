@@ -1,6 +1,6 @@
 # ArcProbe
 
-ArcProbe is a read-only workspace inspection CLI for reverse-engineering workflows. Phase 1 provides the domain, archive and virtual-file readers, CFG inspectors, cross-reference storage and queries, external-process adapters, dynamic-probe boundaries, and a `System.CommandLine` CLI.
+ArcProbe is a read-only workspace inspection CLI for reverse-engineering workflows. Phase 1 provides the domain, archive and virtual-file readers, CFG inspectors, cross-reference storage and queries, external-process adapters, dynamic-probe boundaries, and a `System.CommandLine` CLI. Phase 2 adds ANMC layout inspection, IMGC atlas validation, XtractQuery-backed XQ analysis, UI and XQ cross-reference edges, and the `ui-trace` command.
 
 ## Requirements
 
@@ -30,6 +30,26 @@ Before running commands, the gate backs up each project's complete existing `bin
 Artifact cleanup never follows or replaces a reparse point. A junction, symbolic link, or other `ReparsePoint` used as a root or found below `bin`, `obj`, or `TestResults` causes the gate to fail closed with a nonzero exit before that link or anything it targets is modified.
 
 The smoke path does not require or launch Rizin, GDB, or Ghidra. Real title files are prohibited; see [the synthetic fixture policy](tests/ArcProbe.Tests.Synthetic/README.md).
+
+## Phase 2 verification
+
+Run the complete Phase 2 gate from the repository root:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build/verify-phase2.ps1
+```
+
+The script resolves the repository root from its own location and fails fast on the first unsuccessful check. It runs the Phase 1 verification gate, the dependency license audit, `dotnet test ArcProbe.sln --configuration Release`, and deterministic executable `ui-trace` smoke checks. The synthetic `ui-trace` cases verify a successful trace (exit code `0`), a missing-texture validation failure (exit code `1`), and a missing-profile environment failure (exit code `2`); the successful command is also repeated to verify identical JSON output.
+
+To run it from another current directory, pass an absolute path to the script:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\verify-phase2.ps1'
+```
+
+The Phase 2 gate writes only generated synthetic ANMC, IMGC, ARC0, profile, and schema data to a temporary directory, then removes it. It does not read or require real title assets, Rizin, GDB, Ghidra, XtractQuery, or any external GPL tool. See [the synthetic fixture policy](tests/ArcProbe.Tests.Synthetic/README.md).
+
+Before its own Release test run, the gate takes the same hardened `bin`, `obj`, and `TestResults` snapshot used by Phase 1. Its `finally` path removes newly generated roots and restores every pre-existing tree, including user files and empty directories. A reparse point at or below one of those roots fails the gate closed before the link or its target is modified.
 
 ## License gate
 

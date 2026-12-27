@@ -1,5 +1,7 @@
 [CmdletBinding()]
-param()
+param(
+    [switch] $HelperOnly
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -702,6 +704,10 @@ function Write-SyntheticProfile {
 }
 '@
     [IO.File]::WriteAllText($Path, $json)
+}
+
+if ($HelperOnly) {
+    return
 }
 
 $artifactSnapshot = $null
