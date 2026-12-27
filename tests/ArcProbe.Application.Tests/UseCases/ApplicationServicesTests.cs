@@ -28,6 +28,7 @@ public sealed class ApplicationServicesTests
         Assert.IsType<CompareXrefUseCase>(services.CompareXref);
         Assert.IsType<AnalyzeStaticFunctionUseCase>(services.AnalyzeStaticFunction);
         Assert.IsType<CaptureDynamicProbeUseCase>(services.CaptureDynamicProbe);
+        Assert.IsType<TraceMenuIconSourceUseCase>(services.TraceMenuIconSource);
         Assert.Equal(0, sessionFactory.CallCount);
 
         var spec = new ProbeSpec(

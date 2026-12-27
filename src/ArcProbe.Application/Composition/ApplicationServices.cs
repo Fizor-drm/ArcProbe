@@ -22,7 +22,11 @@ public sealed class ApplicationServices
         Func<ExternalToolPaths, IStaticAnalyzer> staticAnalyzerFactory,
         Func<GdbStubSettings, IDynamicProbe> dynamicProbeFactory,
         Func<string, CancellationToken, Task<byte[]>>? ipsReader = null,
-        IXrefDiffQuery? xrefDiffQuery = null)
+        IXrefDiffQuery? xrefDiffQuery = null,
+        IUiTraceAssetSource? uiTraceAssetSource = null,
+        IUiTraceAnmcExtractor? uiTraceAnmcExtractor = null,
+        IUiTraceImgcValidator? uiTraceImgcValidator = null,
+        IUiTraceXqAnalyzer? uiTraceXqAnalyzer = null)
     {
         ArgumentNullException.ThrowIfNull(workspaceLoader);
         ArgumentNullException.ThrowIfNull(baseVfs);
@@ -41,6 +45,15 @@ public sealed class ApplicationServices
             staticAnalyzerFactory,
             ipsReader);
         CaptureDynamicProbe = new CaptureDynamicProbeUseCase(workspaceLoader, dynamicProbeFactory);
+        TraceMenuIconSource = new TraceMenuIconSourceUseCase(
+            workspaceLoader,
+            uiTraceAssetSource ?? new WorkspaceArchiveUiTraceAssetSource(),
+            uiTraceAnmcExtractor ?? new AnmcUiTraceExtractor(),
+            uiTraceImgcValidator ?? new ImgcUiTraceValidator(),
+            uiTraceXqAnalyzer ?? new TemporaryFileXqScriptAnalyzer(
+                executablePath: null,
+                TimeSpan.FromSeconds(30)),
+            xrefQuery);
     }
 
     public IWorkspaceLoader WorkspaceLoader { get; }
@@ -56,6 +69,8 @@ public sealed class ApplicationServices
     public AnalyzeStaticFunctionUseCase AnalyzeStaticFunction { get; }
 
     public CaptureDynamicProbeUseCase CaptureDynamicProbe { get; }
+
+    public TraceMenuIconSourceUseCase TraceMenuIconSource { get; }
 
     public static ApplicationServices CreateProduction(
         WorkspaceProfile profile,
@@ -75,6 +90,9 @@ public sealed class ApplicationServices
         var xrefQuery = new XrefQueryService(database);
         var xrefDiffQuery = new XrefDiffService(database);
         var sessionFactory = processSessionFactory ?? new ExternalProcessRunner();
+        var uiTraceXqAnalyzer = new TemporaryFileXqScriptAnalyzer(
+            profile.ExternalTools.XtractQueryExe,
+            TimeSpan.FromSeconds(profile.GdbStub.DefaultTimeoutSec));
         return new ApplicationServices(
             workspaceLoader,
             baseVfs,
@@ -83,7 +101,8 @@ public sealed class ApplicationServices
             staticAnalyzerFactory,
             settings => CreateDynamicProbe(profile, settings, sessionFactory),
             ipsReader,
-            xrefDiffQuery);
+            xrefDiffQuery,
+            uiTraceXqAnalyzer: uiTraceXqAnalyzer);
     }
 
     public static ApplicationServices CreateProductionWithRizin(
