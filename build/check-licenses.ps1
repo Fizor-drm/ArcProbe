@@ -46,6 +46,72 @@ function Get-ProjectDirectories {
     return @($directories | Sort-Object -Unique)
 }
 
+function Copy-DirectoryTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Source,
+
+        [Parameter(Mandatory = $true)]
+        [string] $Destination
+    )
+
+    $sourcePath = [IO.Path]::GetFullPath($Source).TrimEnd(
+        [IO.Path]::DirectorySeparatorChar,
+        [IO.Path]::AltDirectorySeparatorChar)
+    $destinationPath = [IO.Path]::GetFullPath($Destination)
+    $sourcePrefix = $sourcePath + [IO.Path]::DirectorySeparatorChar
+    [IO.Directory]::CreateDirectory($destinationPath) | Out-Null
+
+    foreach ($directory in @(Get-ChildItem -LiteralPath $sourcePath -Recurse -Directory -Force)) {
+        $relativePath = $directory.FullName.Substring($sourcePrefix.Length)
+        [IO.Directory]::CreateDirectory((Join-Path $destinationPath $relativePath)) | Out-Null
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $sourcePath -Recurse -File -Force)) {
+        $relativePath = $file.FullName.Substring($sourcePrefix.Length)
+        $destinationFile = Join-Path $destinationPath $relativePath
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destinationFile)) | Out-Null
+        [IO.File]::Copy($file.FullName, $destinationFile, $true)
+    }
+}
+
+function Remove-PathTree {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        return
+    }
+
+    $item = Get-Item -LiteralPath $Path -Force
+    if (-not $item.PSIsContainer) {
+        if ($item.IsReadOnly) {
+            $item.IsReadOnly = $false
+        }
+
+        [IO.File]::Delete($item.FullName)
+        return
+    }
+
+    foreach ($file in @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force)) {
+        if ($file.IsReadOnly) {
+            $file.IsReadOnly = $false
+        }
+
+        [IO.File]::Delete($file.FullName)
+    }
+
+    $directories = @(Get-ChildItem -LiteralPath $item.FullName -Recurse -Directory -Force |
+        Sort-Object { $_.FullName.Length } -Descending)
+    foreach ($directory in $directories) {
+        [IO.Directory]::Delete($directory.FullName, $false)
+    }
+
+    [IO.Directory]::Delete($item.FullName, $false)
+}
+
 function Get-ArtifactSnapshot {
     param(
         [Parameter(Mandatory = $true)]
@@ -53,34 +119,49 @@ function Get-ArtifactSnapshot {
     )
 
     $projectDirectories = @(Get-ProjectDirectories -RepositoryRoot $RepositoryRoot)
-    $existingOutputRoots = @{}
-    $existingTestResultRoots = @{}
-    $existingTestResultEntries = @{}
+    $backupRoot = Join-Path ([IO.Path]::GetTempPath()) (
+        'arcprobe-artifact-backup-' + [Guid]::NewGuid().ToString('N'))
+    [IO.Directory]::CreateDirectory($backupRoot) | Out-Null
+    $rootStates = @()
 
-    foreach ($projectDirectory in $projectDirectories) {
-        foreach ($outputName in @('bin', 'obj')) {
-            $outputPath = Join-Path $projectDirectory $outputName
-            if (Test-Path -LiteralPath $outputPath -PathType Container) {
-                $existingOutputRoots[[IO.Path]::GetFullPath($outputPath)] = $true
+    try {
+        foreach ($projectDirectory in $projectDirectories) {
+            foreach ($rootName in @('bin', 'obj', 'TestResults')) {
+                $rootPath = [IO.Path]::GetFullPath((Join-Path $projectDirectory $rootName))
+                $state = [pscustomobject] @{
+                    Path = $rootPath
+                    Kind = 'Absent'
+                    BackupPath = $null
+                }
+
+                if (Test-Path -LiteralPath $rootPath) {
+                    $item = Get-Item -LiteralPath $rootPath -Force
+                    $backupPath = Join-Path $backupRoot ('root-' + $rootStates.Count)
+                    if ($item.PSIsContainer) {
+                        Copy-DirectoryTree -Source $rootPath -Destination $backupPath
+                        $state.Kind = 'Directory'
+                    }
+                    else {
+                        [IO.File]::Copy($item.FullName, $backupPath, $true)
+                        $state.Kind = 'File'
+                    }
+
+                    $state.BackupPath = $backupPath
+                }
+
+                $rootStates += $state
             }
         }
-
-        $testResultsPath = Join-Path $projectDirectory 'TestResults'
-        if (Test-Path -LiteralPath $testResultsPath -PathType Container) {
-            $resolvedTestResultsPath = [IO.Path]::GetFullPath($testResultsPath)
-            $existingTestResultRoots[$resolvedTestResultsPath] = $true
-            foreach ($entry in @(Get-ChildItem -LiteralPath $resolvedTestResultsPath -Force)) {
-                $existingTestResultEntries[$entry.FullName] = $true
-            }
-        }
+    }
+    catch {
+        Remove-PathTree -Path $backupRoot
+        throw
     }
 
     return [pscustomobject] @{
         RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
-        ProjectDirectories = $projectDirectories
-        ExistingOutputRoots = $existingOutputRoots
-        ExistingTestResultRoots = $existingTestResultRoots
-        ExistingTestResultEntries = $existingTestResultEntries
+        BackupRoot = $backupRoot
+        RootStates = $rootStates
     }
 }
 
@@ -108,43 +189,31 @@ function Remove-GeneratedArtifacts {
         [pscustomobject] $Snapshot
     )
 
-    foreach ($projectDirectory in @($Snapshot.ProjectDirectories)) {
-        foreach ($outputName in @('bin', 'obj')) {
-            $outputPath = [IO.Path]::GetFullPath((Join-Path $projectDirectory $outputName))
-            if (
-                (Test-Path -LiteralPath $outputPath -PathType Container) -and
-                (-not $Snapshot.ExistingOutputRoots.ContainsKey($outputPath))
-            ) {
-                Assert-PathInsideRepository -Path $outputPath -RepositoryRoot $Snapshot.RepositoryRoot
-                [IO.Directory]::Delete($outputPath, $true)
+    $errors = @()
+    foreach ($rootState in @($Snapshot.RootStates)) {
+        try {
+            Assert-PathInsideRepository -Path $rootState.Path -RepositoryRoot $Snapshot.RepositoryRoot
+            Remove-PathTree -Path $rootState.Path
+
+            if ($rootState.Kind -eq 'Directory') {
+                Copy-DirectoryTree -Source $rootState.BackupPath -Destination $rootState.Path
+            }
+            elseif ($rootState.Kind -eq 'File') {
+                [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($rootState.Path)) | Out-Null
+                [IO.File]::Copy($rootState.BackupPath, $rootState.Path, $true)
             }
         }
-
-        $testResultsPath = [IO.Path]::GetFullPath((Join-Path $projectDirectory 'TestResults'))
-        if (-not (Test-Path -LiteralPath $testResultsPath -PathType Container)) {
-            continue
-        }
-
-        if (-not $Snapshot.ExistingTestResultRoots.ContainsKey($testResultsPath)) {
-            Assert-PathInsideRepository -Path $testResultsPath -RepositoryRoot $Snapshot.RepositoryRoot
-            [IO.Directory]::Delete($testResultsPath, $true)
-            continue
-        }
-
-        foreach ($entry in @(Get-ChildItem -LiteralPath $testResultsPath -Force)) {
-            if ($Snapshot.ExistingTestResultEntries.ContainsKey($entry.FullName)) {
-                continue
-            }
-
-            Assert-PathInsideRepository -Path $entry.FullName -RepositoryRoot $Snapshot.RepositoryRoot
-            if ($entry.PSIsContainer) {
-                [IO.Directory]::Delete($entry.FullName, $true)
-            }
-            else {
-                [IO.File]::Delete($entry.FullName)
-            }
+        catch {
+            $errors += ($rootState.Path + ': ' + $_.Exception.Message)
         }
     }
+
+    if ($errors.Count -gt 0) {
+        throw ('Artifact restoration failed; backup retained at ' + $Snapshot.BackupRoot + '. ' +
+            ($errors -join ' | '))
+    }
+
+    Remove-PathTree -Path $Snapshot.BackupRoot
 }
 
 function Invoke-ArtifactCleanupSelfTest {
@@ -160,20 +229,30 @@ function Invoke-ArtifactCleanupSelfTest {
         [IO.File]::WriteAllText((Join-Path $testProject 'ProjectB.csproj'), '<Project />')
 
         $existingObj = Join-Path $sourceProject 'obj'
+        $existingEmptyDirectory = Join-Path $existingObj 'empty-user-directory'
         $existingResults = Join-Path $testProject 'TestResults/existing'
-        [IO.Directory]::CreateDirectory($existingObj) | Out-Null
+        [IO.Directory]::CreateDirectory($existingEmptyDirectory) | Out-Null
         [IO.Directory]::CreateDirectory($existingResults) | Out-Null
-        [IO.File]::WriteAllText((Join-Path $existingObj 'keep.txt'), 'keep')
-        [IO.File]::WriteAllText((Join-Path $existingResults 'keep.txt'), 'keep')
+        $existingObjMarker = Join-Path $existingObj 'keep.txt'
+        $existingResultsMarker = Join-Path $existingResults 'keep.txt'
+        [IO.File]::WriteAllText($existingObjMarker, 'original')
+        [IO.File]::WriteAllText($existingResultsMarker, 'original')
 
         $snapshot = Get-ArtifactSnapshot -RepositoryRoot $temporaryRoot
 
+        $generatedObjTree = Join-Path $existingObj 'Release/net8.0'
+        $generatedResult = Join-Path $existingResults 'coverage.cobertura.xml'
         $newBin = Join-Path $sourceProject 'bin'
         $newObj = Join-Path $testProject 'obj'
         $newResults = Join-Path $testProject 'TestResults/new-run'
+        [IO.Directory]::CreateDirectory($generatedObjTree) | Out-Null
         [IO.Directory]::CreateDirectory($newBin) | Out-Null
         [IO.Directory]::CreateDirectory($newObj) | Out-Null
         [IO.Directory]::CreateDirectory($newResults) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $generatedObjTree 'generated.dll'), 'generated')
+        [IO.File]::WriteAllText($generatedResult, '<coverage />')
+        [IO.File]::WriteAllText($existingObjMarker, 'changed by build')
+        [IO.File]::WriteAllText($existingResultsMarker, 'changed by test')
         [IO.File]::WriteAllText((Join-Path $newBin 'generated.dll'), 'generated')
         [IO.File]::WriteAllText((Join-Path $newObj 'generated.assets.json'), '{}')
         [IO.File]::WriteAllText((Join-Path $newResults 'coverage.cobertura.xml'), '<coverage />')
@@ -181,24 +260,25 @@ function Invoke-ArtifactCleanupSelfTest {
         Remove-GeneratedArtifacts -Snapshot $snapshot
 
         if (
+            (Test-Path -LiteralPath $generatedObjTree) -or
+            (Test-Path -LiteralPath $generatedResult) -or
             (Test-Path -LiteralPath $newBin) -or
             (Test-Path -LiteralPath $newObj) -or
             (Test-Path -LiteralPath $newResults)
         ) {
-            throw 'Artifact cleanup self-test left a newly generated directory behind.'
+            throw 'Artifact cleanup self-test left a newly generated descendant behind.'
         }
 
         if (
-            (-not (Test-Path -LiteralPath (Join-Path $existingObj 'keep.txt'))) -or
-            (-not (Test-Path -LiteralPath (Join-Path $existingResults 'keep.txt')))
+            (-not (Test-Path -LiteralPath $existingEmptyDirectory -PathType Container)) -or
+            ([IO.File]::ReadAllText($existingObjMarker) -cne 'original') -or
+            ([IO.File]::ReadAllText($existingResultsMarker) -cne 'original')
         ) {
-            throw 'Artifact cleanup self-test removed a pre-existing artifact.'
+            throw 'Artifact cleanup self-test did not restore the pre-existing artifact state.'
         }
     }
     finally {
-        if (Test-Path -LiteralPath $temporaryRoot) {
-            [IO.Directory]::Delete($temporaryRoot, $true)
-        }
+        Remove-PathTree -Path $temporaryRoot
     }
 }
 
@@ -526,7 +606,7 @@ if ($SelfTest) {
     try {
         Invoke-ArtifactCleanupSelfTest
         Invoke-LicenseAuditSelfTests
-        Write-Host 'PASS: license audit self-tests preserved one-package counts, rejected unparsed rows, GPL/AGPL/LGPL variants, classification mismatches, policy widening, and generated artifact leaks.'
+        Write-Host 'PASS: license audit self-tests preserved one-package counts, restored pre-existing artifact trees, rejected unparsed rows, GPL/AGPL/LGPL variants, classification mismatches, policy widening, and generated artifact leaks.'
         exit 0
     }
     catch {

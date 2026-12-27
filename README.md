@@ -25,7 +25,7 @@ To run from another current directory, pass an absolute path to the script:
 powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\verify-phase1.ps1'
 ```
 
-The gate records existing project `bin`, `obj`, and `TestResults` entries before it starts. Its `finally` path removes newly created smoke inputs, coverage entries, and project output directories while preserving output that already existed. Generated output is never committed.
+Before running commands, the gate backs up each project's complete existing `bin`, `obj`, and `TestResults` trees. Its `finally` path removes new smoke inputs and output roots, then restores every pre-existing tree exactly, including user files and empty directories. Generated output is never committed.
 
 The smoke path does not require or launch Rizin, GDB, or Ghidra. Real title files are prohibited; see [the synthetic fixture policy](tests/ArcProbe.Tests.Synthetic/README.md).
 
@@ -45,6 +45,6 @@ To invoke it from another current directory, use an absolute script path:
 powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\check-licenses.ps1'
 ```
 
-Like the verification gate, the license audit records pre-existing project `bin`, `obj`, and `TestResults` entries and removes newly generated entries in its `finally` path.
+Like the verification gate, the license audit backs up each project's complete existing `bin`, `obj`, and `TestResults` trees. Its `finally` path removes new output roots and restores pre-existing trees exactly.
 
 The license audit runs its negative self-tests on every invocation. To run only those checks, use `build/check-licenses.ps1 -SelfTest`.
