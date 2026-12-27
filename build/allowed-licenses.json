@@ -13,6 +13,11 @@
       "declaredLicense": "expression:MIT"
     },
     {
+      "id": "Microsoft.AspNetCore.TestHost",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
       "id": "Microsoft.CodeCoverage",
       "license": "MIT",
       "declaredLicense": "file:LICENSE_MIT.txt"
@@ -74,6 +79,11 @@
     },
     {
       "id": "System.CommandLine",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
+      "id": "System.IO.Pipelines",
       "license": "MIT",
       "declaredLicense": "expression:MIT"
     },

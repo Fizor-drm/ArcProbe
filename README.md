@@ -1,13 +1,13 @@
 # ArcProbe
 
-ArcProbe is a read-only workspace inspection CLI for reverse-engineering workflows. Phase 1 provides the domain, archive and virtual-file readers, CFG inspectors, cross-reference storage and queries, external-process adapters, dynamic-probe boundaries, and a `System.CommandLine` CLI. Phase 2 adds ANMC layout inspection, IMGC atlas validation, XtractQuery-backed XQ analysis, UI and XQ cross-reference edges, and the `ui-trace` command.
+ArcProbe is a read-only workspace inspection CLI for reverse-engineering workflows. Phase 1 provides the domain, archive and virtual-file readers, CFG inspectors, cross-reference storage and queries, external-process adapters, dynamic-probe boundaries, and a `System.CommandLine` CLI. Phase 2 adds ANMC layout inspection, IMGC atlas validation, XtractQuery-backed XQ analysis, UI and XQ cross-reference edges, and the `ui-trace` command. Phase 3 adds the cached Ghidra process adapter, ExpHeap pointer interpretation, static-versus-dynamic analysis helpers, a read-only MCP server, an explicit MOD save-lint gate, and an optional WPF application host.
 
 ## Requirements
 
 - .NET SDK 8.0.425 or a compatible patch release selected by `global.json`
 - PowerShell for the verification scripts
 
-Rizin, GDB, and Ghidra are not required for the Phase 1 verification gate. Their integration paths are exercised through synthetic adapters and fixtures.
+Rizin, GDB, and Ghidra are not required for the verification gates. Their integration paths are exercised through synthetic adapters and fixtures.
 
 ## Phase 1 verification
 
@@ -50,6 +50,43 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\v
 The Phase 2 gate writes only generated synthetic ANMC, IMGC, ARC0, profile, and schema data to a temporary directory, then removes it. It does not read or require real title assets, Rizin, GDB, Ghidra, XtractQuery, or any external GPL tool. See [the synthetic fixture policy](tests/ArcProbe.Tests.Synthetic/README.md).
 
 Before its own Release test run, the gate takes the same hardened `bin`, `obj`, and `TestResults` snapshot used by Phase 1. Its `finally` path removes newly generated roots and restores every pre-existing tree, including user files and empty directories. A reparse point at or below one of those roots fails the gate closed before the link or its target is modified.
+
+## Phase 3 verification
+
+Run the complete Phase 3 gate from the repository root:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build/verify-phase3.ps1
+```
+
+The script resolves the repository root from its own location and fails fast on the first unsuccessful check. It first verifies that the MCP server, MOD save-gate integration, and WPF host projects and their test projects are included in `ArcProbe.sln`, with each test project marked for VSTest. It then runs the dependency license audit, `dotnet test ArcProbe.sln --configuration Release`, and focused Release test runs for the MCP stdio contract, JSON-RPC errors, in-memory SSE transport, Ghidra adapter and cache invalidation, ExpHeap bounds, and MOD save-gate behavior. Each focused run must produce a non-empty TRX result in which every selected test passed; a filter that matches no tests fails the gate.
+
+The gate uses generated in-memory data and fake process runners. It does not require a real title binary, RAM dump, Ghidra installation, external-tool DLL, or visible WPF desktop session. Like the earlier gates, it snapshots and restores each project's existing `bin`, `obj`, and `TestResults` trees and fails closed on reparse points.
+
+To run it from another current directory, pass an absolute path to the script:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\verify-phase3.ps1'
+```
+
+## MCP server
+
+Build the solution, then start the line-delimited JSON-RPC server over stdio with an explicit workspace profile:
+
+```powershell
+dotnet build ArcProbe.sln --configuration Release
+dotnet run --project src/ArcProbe.McpServer/ArcProbe.McpServer.csproj --configuration Release --no-build -- --transport stdio --profile '<path-to-workspace-profile.json>'
+```
+
+For HTTP/SSE, choose every listen address explicitly. There is no default production address:
+
+```powershell
+dotnet run --project src/ArcProbe.McpServer/ArcProbe.McpServer.csproj --configuration Release --no-build -- --transport sse --profile '<path-to-workspace-profile.json>' --url http://127.0.0.1:8080
+```
+
+The SSE event stream is at `/sse`. Its `endpoint` event supplies the `/messages?sessionId=...` URL that receives JSON-RPC POST requests. The server exposes the six read-only tools `arcprobe_lint_archive`, `arcprobe_xref_query`, `arcprobe_xref_diff_ids`, `arcprobe_ui_icon_trace`, `arcprobe_static_function`, and `arcprobe_gdb_oneshot_probe`. Stdio writes only protocol responses to stdout; diagnostics and SSE host logging go to stderr.
+
+The optional `ArcProbe.WpfHost` project is a presentation seam with injected application services. `dotnet run --project src/ArcProbe.WpfHost/ArcProbe.WpfHost.csproj --configuration Release` opens the host without a configured service, so analysis actions report that an application service must be injected. An embedding application constructs `App` with `ApplicationServices` or `WpfHostComposition.FromApplicationServices`; the WPF project does not discover profiles or perform parsing itself.
 
 ## License gate
 
