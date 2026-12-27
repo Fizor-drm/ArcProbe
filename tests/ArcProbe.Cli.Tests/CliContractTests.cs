@@ -10,6 +10,10 @@ using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.Tests.Synthetic.Archives;
+using ArcProbe.Tests.Synthetic.CfgBin;
+using ArcProbe.Tests.Synthetic.Ips;
+using ArcProbe.Xref.Queries;
 
 namespace ArcProbe.Cli.Tests;
 
@@ -78,8 +82,8 @@ public sealed class CliContractTests
     [Fact]
     public async Task XrefCompareAcceptsBaseTargetAndDomainFlags()
     {
-        var query = new RecordingXrefQuery();
-        var services = FixtureServices.Create(xrefQuery: query);
+        var diffQuery = new RecordingXrefDiffQuery();
+        var services = FixtureServices.Create(xrefDiffQuery: diffQuery);
         var root = CommandFactory.CreateRootCommand(services);
         var console = new TestConsole();
 
@@ -99,21 +103,14 @@ public sealed class CliContractTests
             console);
 
         Assert.Equal(0, exitCode);
-        Assert.Collection(
-            query.Queries,
-            baseQuery =>
-            {
-                Assert.Equal("1626", baseQuery.QueryId);
-                Assert.Equal("battle_command", baseQuery.Domain);
-            },
-            targetQuery =>
-            {
-                Assert.Equal("1761", targetQuery.QueryId);
-                Assert.Equal("battle_command", targetQuery.Domain);
-            });
+        Assert.Equal("1626", diffQuery.BaseQuery?.QueryId);
+        Assert.Equal("1761", diffQuery.TargetQuery?.QueryId);
+        Assert.Equal("battle_command", diffQuery.BaseQuery?.Domain);
+        Assert.Equal("battle_command", diffQuery.TargetQuery?.Domain);
         using var document = JsonDocument.Parse(GetOutput(console));
-        Assert.True(document.RootElement.TryGetProperty("base", out _));
-        Assert.True(document.RootElement.TryGetProperty("target", out _));
+        var missingEdge = Assert.Single(document.RootElement.GetProperty("missingEdges").EnumerateArray());
+        Assert.Equal("References", missingEdge.GetProperty("relation").GetString());
+        Assert.Equal("script", missingEdge.GetProperty("targetDomainKey").GetString());
     }
 
     [Fact]
@@ -143,6 +140,125 @@ public sealed class CliContractTests
         using var document = JsonDocument.Parse(GetOutput(console));
         Assert.Equal(
             WorkspaceProfileValidationException.DefaultCode,
+            document.RootElement.GetProperty("diagnostics")[0].GetProperty("code").GetString());
+    }
+
+    [Fact]
+    public async Task LintReadsFilesystemArchiveAndForwardsIpsOverlayWithoutMutatingInput()
+    {
+        var directory = Directory.CreateTempSubdirectory("arcprobe-cli-lint-");
+        try
+        {
+            var cfgBinBuilder = new SyntheticT2bBuilder();
+            var stringOffset = cfgBinBuilder.AddString(new string('a', 15));
+            cfgBinBuilder.AddEntry(
+                descriptorBytes: [0x01],
+                parameterCount: 2,
+                stringOffsets: [stringOffset]);
+            var archiveBytes = new SyntheticArc0Builder()
+                .AddFile("cfg.bin", cfgBinBuilder.Build())
+                .AddFile("code.bin", [0x11, 0x22, 0x33, 0x44])
+                .Build();
+            var ipsBytes = new SyntheticIpsBuilder()
+                .AddReplacement(1, [0xAA, 0xBB])
+                .Build();
+            var archivePath = Path.Combine(directory.FullName, "valid.arc0");
+            var ipsPath = Path.Combine(directory.FullName, "code.ips");
+            await File.WriteAllBytesAsync(archivePath, archiveBytes);
+            var inspector = new VfsReadingInspector();
+            string? requestedIpsPath = null;
+            var services = FixtureServices.Create(
+                inspectors: [inspector],
+                ipsReader: (path, _) =>
+                {
+                    requestedIpsPath = path;
+                    return Task.FromResult(ipsBytes);
+                });
+            var root = CommandFactory.CreateRootCommand(services);
+            var console = new TestConsole();
+
+            var exitCode = await root.InvokeAsync(
+                [
+                    "lint",
+                    "--profile",
+                    "synthetic.profile.json",
+                    "--target",
+                    archivePath,
+                    "--ips",
+                    ipsPath,
+                    "--format",
+                    "json",
+                ],
+                console);
+
+            Assert.Equal(0, exitCode);
+            Assert.Equal(ipsPath, requestedIpsPath);
+            Assert.Equal("cfg.bin", Assert.Single(inspector.VirtualPaths));
+            Assert.Equal([0x11, 0xAA, 0xBB, 0x44], Assert.Single(inspector.CodeBytes));
+            Assert.Equal(archiveBytes, await File.ReadAllBytesAsync(archivePath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidUsageCases))]
+    public async Task InvalidCommandUsageReturnsValidationExitCode(string[] arguments)
+    {
+        var services = FixtureServices.Create();
+        var root = CommandFactory.CreateRootCommand(services);
+        var console = new TestConsole();
+
+        var exitCode = await root.InvokeAsync(arguments, console);
+
+        Assert.Equal(1, exitCode);
+        Assert.Contains("L5-CLI-001", GetOutput(console));
+    }
+
+    [Theory]
+    [InlineData("GDB_TIMEOUT", DiagnosticSeverity.Error)]
+    [InlineData("GDB_TARGET_TERMINATED", DiagnosticSeverity.Error)]
+    [InlineData("GDB_CLEANUP_DIAGNOSTIC", DiagnosticSeverity.Warning)]
+    public async Task ProbeEnvironmentDiagnosticsReturnEnvironmentExitCode(
+        string diagnosticCode,
+        DiagnosticSeverity severity)
+    {
+        var diagnostic = new Diagnostic(
+            diagnosticCode,
+            severity,
+            "gdb://synthetic",
+            "A healthy GDB capture and cleanup",
+            "Synthetic GDB failure",
+            "Inspect the emulator connection and retry.");
+        var probe = new StaticDynamicProbe(new ProbeCaptureResult(
+            Address3DS.FromUInt32(0x004EBA0C),
+            null,
+            detachedCleanly: true,
+            [],
+            [diagnostic]));
+        var services = FixtureServices.Create(dynamicProbe: probe);
+        var root = CommandFactory.CreateRootCommand(services);
+        var console = new TestConsole();
+
+        var exitCode = await root.InvokeAsync(
+            [
+                "probe",
+                "once",
+                "--profile",
+                "synthetic.profile.json",
+                "--addr",
+                "0x004EBA0C",
+                "--format",
+                "json",
+            ],
+            console);
+
+        Assert.Equal(2, exitCode);
+        using var document = JsonDocument.Parse(GetOutput(console));
+        Assert.Equal(
+            diagnosticCode,
             document.RootElement.GetProperty("diagnostics")[0].GetProperty("code").GetString());
     }
 
@@ -210,8 +326,41 @@ public sealed class CliContractTests
         Assert.Equal(0x004EBA0Cu, spec.TargetAddress.ToUInt32());
         Assert.True(spec.CaptureReturn);
         Assert.Equal(3, spec.MaxHits);
+        Assert.Equal(TimeSpan.FromSeconds(30), spec.Timeout);
         using var document = JsonDocument.Parse(GetOutput(console));
         Assert.True(document.RootElement.GetProperty("detachedCleanly").GetBoolean());
+    }
+
+    [Fact]
+    public void XrefDiffFormattersEmitMissingEdgesDeterministically()
+    {
+        var result = new XrefDiffResult(
+            [
+                new XrefDiffEdge(
+                    new XrefEdge("1626", "script-42", "References", "{}"),
+                    "XqScript",
+                    "script",
+                    "arc0://base/cfg.bin",
+                    "arc0://target/cfg.bin"),
+            ],
+            new Dictionary<string, string>
+            {
+                ["target"] = "target-sha256",
+                ["base"] = "base-sha256",
+            });
+        var formatter = new ResultFormatter();
+
+        var firstJson = formatter.Format(result, OutputFormat.Json);
+        var firstMarkdown = formatter.Format(result, OutputFormat.Markdown);
+
+        Assert.Equal(firstJson, formatter.Format(result, OutputFormat.Json));
+        Assert.Equal(firstMarkdown, formatter.Format(result, OutputFormat.Markdown));
+        using var document = JsonDocument.Parse(firstJson);
+        Assert.Equal(
+            "References",
+            document.RootElement.GetProperty("missingEdges")[0].GetProperty("relation").GetString());
+        Assert.Contains("## Missing edges", firstMarkdown);
+        Assert.Contains("script-42", firstMarkdown);
     }
 
     [Fact]
@@ -226,7 +375,7 @@ public sealed class CliContractTests
                     "arc0://target/cfg.bin#0x10",
                     "16-byte alignment",
                     "offset 15",
-                    "Pad the section to the next 16-byte boundary."),
+                    "Pad the | section to the next 16-byte boundary."),
             ]);
         var formatter = new ResultFormatter();
 
@@ -238,14 +387,29 @@ public sealed class CliContractTests
         Assert.Contains("Severity", table, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Location", table, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("Remediation", table, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("Pad the \\| section", table);
         Assert.Contains("L5-T2B-ALIGN-001", firstMarkdown);
-        Assert.Contains("Pad the section to the next 16-byte boundary.", firstMarkdown);
+        Assert.Contains("Pad the \\| section to the next 16-byte boundary.", firstMarkdown);
         Assert.Equal(firstMarkdown, secondMarkdown);
+        Assert.Equal(
+            formatter.Format(result, OutputFormat.Json),
+            formatter.Format(result, OutputFormat.Json));
         Assert.DoesNotContain("17 ms", firstMarkdown, StringComparison.OrdinalIgnoreCase);
     }
 
     private static string GetOutput(TestConsole console) =>
         console.Out.ToString() ?? throw new InvalidOperationException("The test console did not capture output.");
+
+    public static TheoryData<string[]> InvalidUsageCases => new()
+    {
+        new[] { "lint", "--format", "yaml", "--target", "synthetic.cfg.bin" },
+        new[] { "lint", "--format", "json" },
+        new[] { "static", "inspect", "--addr", "not-an-address", "--format", "json" },
+        new[] { "probe", "once", "--addr", "0x004EBA0C", "--max-hits", "0", "--format", "json" },
+        new[] { "probe", "once", "--addr", "0x004EBA0C", "--max-hits", "-1", "--format", "json" },
+        new[] { "probe", "once", "--addr", "0x004EBA0C", "--max-hits", "many", "--format", "json" },
+        new[] { "probe", "once", "--addr", "0x004EBA0C", "--timeout-sec", "0", "--format", "json" },
+    };
 
     private sealed class FixtureServices
     {
@@ -253,8 +417,10 @@ public sealed class CliContractTests
             IWorkspaceLoader? workspaceLoader = null,
             IEnumerable<IInspector>? inspectors = null,
             IXrefQuery? xrefQuery = null,
+            IXrefDiffQuery? xrefDiffQuery = null,
             IStaticAnalyzer? staticAnalyzer = null,
-            IDynamicProbe? dynamicProbe = null)
+            IDynamicProbe? dynamicProbe = null,
+            Func<string, CancellationToken, Task<byte[]>>? ipsReader = null)
         {
             return new ApplicationServices(
                 workspaceLoader ?? new FixtureWorkspaceLoader(),
@@ -262,7 +428,9 @@ public sealed class CliContractTests
                 inspectors ?? [new StaticInspector([])],
                 xrefQuery ?? new EmptyXrefQuery(),
                 _ => staticAnalyzer ?? new EmptyStaticAnalyzer(),
-                _ => dynamicProbe ?? new EmptyDynamicProbe());
+                _ => dynamicProbe ?? new EmptyDynamicProbe(),
+                ipsReader,
+                xrefDiffQuery);
         }
     }
 
@@ -319,8 +487,16 @@ public sealed class CliContractTests
 
     private sealed class FixtureVfs : IReadOnlyVfs
     {
-        public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken) =>
-            Task.FromException<Stream>(new FileNotFoundException(virtualPath, virtualPath));
+        public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken)
+        {
+            if (virtualPath == "code.bin")
+            {
+                Stream stream = new MemoryStream([0x00, 0xBF, 0x70, 0x47], writable: false);
+                return Task.FromResult(stream);
+            }
+
+            return Task.FromException<Stream>(new FileNotFoundException(virtualPath, virtualPath));
+        }
     }
 
     private sealed class StaticInspector : IInspector
@@ -338,6 +514,25 @@ public sealed class CliContractTests
             Task.FromResult(_diagnostics);
     }
 
+    private sealed class VfsReadingInspector : IInspector
+    {
+        public List<string> VirtualPaths { get; } = [];
+
+        public List<byte[]> CodeBytes { get; } = [];
+
+        public async Task<IReadOnlyList<Diagnostic>> InspectAsync(
+            InspectionContext context,
+            CancellationToken cancellationToken)
+        {
+            VirtualPaths.Add(context.VirtualPath);
+            await using var stream = await context.Vfs.OpenReadAsync("code.bin", cancellationToken);
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer, cancellationToken);
+            CodeBytes.Add(buffer.ToArray());
+            return [];
+        }
+    }
+
     private sealed class EmptyXrefQuery : IXrefQuery
     {
         public Task<XrefQueryResult> QueryAsync(
@@ -346,16 +541,33 @@ public sealed class CliContractTests
             Task.FromResult(new XrefQueryResult([], [], new Dictionary<string, string>()));
     }
 
-    private sealed class RecordingXrefQuery : IXrefQuery
+    private sealed class RecordingXrefDiffQuery : IXrefDiffQuery
     {
-        public List<XrefQuery> Queries { get; } = [];
+        public XrefQuery? BaseQuery { get; private set; }
 
-        public Task<XrefQueryResult> QueryAsync(
-            XrefQuery query,
+        public XrefQuery? TargetQuery { get; private set; }
+
+        public Task<XrefDiffResult> CompareAsync(
+            XrefQuery baseQuery,
+            XrefQuery targetQuery,
             CancellationToken cancellationToken)
         {
-            Queries.Add(query);
-            return Task.FromResult(new XrefQueryResult([], [], new Dictionary<string, string>()));
+            BaseQuery = baseQuery;
+            TargetQuery = targetQuery;
+            return Task.FromResult(new XrefDiffResult(
+                [
+                    new XrefDiffEdge(
+                        new XrefEdge("1626", "script-42", "References", "{}"),
+                        "XqScript",
+                        "script",
+                        "arc0://base/cfg.bin",
+                        "arc0://target/cfg.bin"),
+                ],
+                new Dictionary<string, string>
+                {
+                    ["base"] = "base-sha256",
+                    ["target"] = "target-sha256",
+                }));
         }
     }
 
@@ -417,5 +629,13 @@ public sealed class CliContractTests
                 [],
                 []));
         }
+    }
+
+    private sealed class StaticDynamicProbe(ProbeCaptureResult result) : IDynamicProbe
+    {
+        public Task<ProbeCaptureResult> CaptureAsync(
+            ProbeSpec spec,
+            CancellationToken cancellationToken) =>
+            Task.FromResult(result);
     }
 }

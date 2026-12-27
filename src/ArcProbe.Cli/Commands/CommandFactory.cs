@@ -78,14 +78,14 @@ public static class CommandFactory
                 return;
             }
 
+            var ips = context.ParseResult.GetValueForOption(ipsOption);
             var profile = GetProfilePath(context, profileOption);
             await ExecuteAsync(context, format, async cancellationToken =>
             {
                 var services = await servicesFactory(profile, cancellationToken);
                 var result = await services.LintWorkspace.ExecuteAsync(
-                    profile,
+                    new LintWorkspaceRequest(profile, target, ips),
                     services.BaseVfs,
-                    target,
                     cancellationToken);
                 WriteResult(context, formatter.Format(result, format));
                 return GetDiagnosticExitCode(result);
@@ -150,13 +150,13 @@ public static class CommandFactory
             await ExecuteAsync(context, format, async cancellationToken =>
             {
                 var services = await servicesFactory(profile, cancellationToken);
-                var baseResult = await services.QueryXref.ExecuteAsync(
+                var compare = services.CompareXref
+                    ?? throw new InvalidOperationException("The xref diff query is not configured.");
+                var result = await compare.ExecuteAsync(
                     new XrefQuery(baseId!, domain!, includeNativeTables),
-                    cancellationToken);
-                var targetResult = await services.QueryXref.ExecuteAsync(
                     new XrefQuery(targetId!, domain!, includeNativeTables),
                     cancellationToken);
-                WriteResult(context, formatter.Format(baseResult, targetResult, format));
+                WriteResult(context, formatter.Format(result, format));
                 return ExitCode.Success;
             });
         });
@@ -302,6 +302,12 @@ public static class CommandFactory
                 return;
             }
 
+            if (maxHits <= 0)
+            {
+                WriteUsageError(context, format, "--max-hits", maxHitsValue, "The hit count must be positive.");
+                return;
+            }
+
             var timeoutValue = context.ParseResult.GetValueForOption(timeoutOption);
             int? timeoutSeconds = null;
             if (timeoutValue is not null)
@@ -329,17 +335,7 @@ public static class CommandFactory
             var captureReturn = context.ParseResult.GetValueForOption(captureReturnOption);
             await ExecuteAsync(context, format, async cancellationToken =>
             {
-                var configuredTimeoutSeconds = timeoutSeconds ?? 0;
-                using var timeoutSource = timeoutSeconds is null
-                    ? null
-                    : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                if (timeoutSource is not null)
-                {
-                    timeoutSource.CancelAfter(TimeSpan.FromSeconds(configuredTimeoutSeconds));
-                }
-
-                var effectiveToken = timeoutSource?.Token ?? cancellationToken;
-                var services = await servicesFactory(profile, effectiveToken);
+                var services = await servicesFactory(profile, cancellationToken);
                 var spec = new ProbeSpec(
                     Address3DS.FromUInt32(address),
                     ProbeInstructionSet.Arm,
@@ -347,11 +343,12 @@ public static class CommandFactory
                     maxHits,
                     registers: [],
                     memoryDumps: [],
-                    captureReturn);
+                    captureReturn,
+                    timeoutSeconds is null ? null : TimeSpan.FromSeconds(timeoutSeconds.Value));
                 var result = await services.CaptureDynamicProbe.ExecuteAsync(
                     profile,
                     spec,
-                    effectiveToken);
+                    cancellationToken);
                 WriteResult(context, formatter.Format(result, format));
                 return GetProbeExitCode(result);
             });
@@ -409,7 +406,7 @@ public static class CommandFactory
             remediation);
         var result = DiagnosticResult.From(TimeSpan.Zero, [diagnostic]);
         WriteResult(context, new ResultFormatter().Format(result, format));
-        context.ExitCode = (int)ExitCode.EnvironmentError;
+        context.ExitCode = (int)ExitCode.ValidationError;
     }
 
     private static void WriteResult(InvocationContext context, string output) =>
@@ -447,7 +444,12 @@ public static class CommandFactory
                code.StartsWith("L5-CANCEL-", StringComparison.Ordinal) ||
                code.StartsWith("L5-IPS-", StringComparison.Ordinal) ||
                code.StartsWith("L5-PROFILE-", StringComparison.Ordinal) ||
-               code.StartsWith("L5-ARCHIVE-", StringComparison.Ordinal);
+               code.StartsWith("L5-ARCHIVE-", StringComparison.Ordinal) ||
+               code is "GDB_TIMEOUT" or
+                   "GDB_TARGET_TERMINATED" or
+                   "GDB_CLEANUP_DIAGNOSTIC" or
+                   "GDB_DETACH_FAILED" or
+                   "GDB_MEMORY_CAPTURE_FAILED";
     }
 
     private static bool TryParseUInt32(string value, out uint parsed)

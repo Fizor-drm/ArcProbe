@@ -43,6 +43,10 @@ public sealed class AnalyzeStaticFunctionUseCaseTests
         Assert.Equal(Address3DS.FromUInt32(0x00100000), request.VirtualAddress);
         Assert.True(request.IncludeDecompilation);
         Assert.Equal([1626u, 1761u], request.ImmediateSearchValues);
+        var memorySegment = Assert.Single(request.MemorySegments);
+        Assert.Equal(0u, memorySegment.FileOffset);
+        Assert.Equal(Address3DS.FromUInt32(0x00100000), memorySegment.VirtualAddress);
+        Assert.Equal(originalBytes.Length, memorySegment.Length);
         Assert.NotSame(baseVfs, request.Overlay);
         Assert.Equal(new byte[] { 0, 1, 0xAA, 0xBB, 4, 5, 6, 7 }, await ReadAllAsync(request.Overlay, "code.bin"));
         Assert.Equal(originalBytes, await ReadAllAsync(baseVfs, "code.bin"));

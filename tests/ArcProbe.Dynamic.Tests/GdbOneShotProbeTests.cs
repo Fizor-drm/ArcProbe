@@ -68,6 +68,22 @@ public sealed class GdbOneShotProbeTests
     }
 
     [Fact]
+    public async Task CaptureAsync_SpecTimeoutOverridesTheProbeDefault()
+    {
+        await using var server = new MockGdbMiServer(
+            new MockGdbMiServerOptions(MockGdbMiScenario.Timeout));
+        var (_, probe) = CreateAdapterAndProbe(server, TimeSpan.FromSeconds(10));
+
+        var result = await probe.CaptureAsync(
+            CreateSpec(timeout: TimeSpan.FromMilliseconds(100)),
+            CancellationToken.None);
+
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "GDB_TIMEOUT");
+        Assert.True(result.DetachedCleanly);
+        AssertCleanupLifecycle(server, expectedDetachedCleanly: true);
+    }
+
+    [Fact]
     public async Task CaptureAsync_ReturnCapture_UsesTemporaryLrBreakpointAndCapturesR0()
     {
         await using var server = new MockGdbMiServer(
@@ -186,7 +202,9 @@ public sealed class GdbOneShotProbeTests
         return (adapter, new GdbOneShotProbe(adapter, timeout ?? TimeSpan.FromSeconds(5)));
     }
 
-    private static ProbeSpec CreateSpec(bool captureReturn = false)
+    private static ProbeSpec CreateSpec(
+        bool captureReturn = false,
+        TimeSpan? timeout = null)
     {
         return new ProbeSpec(
             Address3DS.FromUInt32(0x004EBA0C),
@@ -195,7 +213,8 @@ public sealed class GdbOneShotProbeTests
             maxHits: 1,
             DefaultRegisters,
             [new MemoryDumpSpec("*($r0)@16", 16)],
-            captureReturn);
+            captureReturn,
+            timeout);
     }
 
     private static void AssertCleanupLifecycle(

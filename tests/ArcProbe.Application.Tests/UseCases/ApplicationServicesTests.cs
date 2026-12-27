@@ -25,6 +25,7 @@ public sealed class ApplicationServicesTests
         Assert.IsType<WorkspaceProfileLoader>(services.WorkspaceLoader);
         Assert.IsType<LintWorkspaceUseCase>(services.LintWorkspace);
         Assert.IsType<QueryXrefUseCase>(services.QueryXref);
+        Assert.IsType<CompareXrefUseCase>(services.CompareXref);
         Assert.IsType<AnalyzeStaticFunctionUseCase>(services.AnalyzeStaticFunction);
         Assert.IsType<CaptureDynamicProbeUseCase>(services.CaptureDynamicProbe);
         Assert.Equal(0, sessionFactory.CallCount);
@@ -47,10 +48,69 @@ public sealed class ApplicationServicesTests
         Assert.Equal("L5-ENV-001", Assert.Single(result.Diagnostics).Code);
     }
 
+    [Fact]
+    public async Task CreateProductionWithRizinComposesTheIsolatedStaticAnalyzer()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var baseVfs = new CodeVfs();
+        var runner = new RecordingProcessRunner();
+        var services = ApplicationServices.CreateProductionWithRizin(
+            workspace.Profile,
+            baseVfs,
+            runner);
+
+        var result = await services.AnalyzeStaticFunction.ExecuteAsync(
+            workspace,
+            baseVfs,
+            Address3DS.FromUInt32(0x00100000),
+            includeDecompilation: false,
+            immediateSearchValues: [],
+            CancellationToken.None);
+
+        Assert.Contains("nop", result.Disassembly, StringComparison.Ordinal);
+        var specification = Assert.Single(runner.Specifications);
+        Assert.Equal("synthetic-rizin.exe", specification.ExecutablePath);
+    }
+
     private sealed class FixtureVfs : IReadOnlyVfs
     {
         public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken) =>
             Task.FromException<Stream>(new FileNotFoundException());
+    }
+
+    private sealed class CodeVfs : IReadOnlyVfs
+    {
+        public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken)
+        {
+            if (virtualPath != "code.bin")
+            {
+                return Task.FromException<Stream>(new FileNotFoundException(virtualPath, virtualPath));
+            }
+
+            Stream stream = new MemoryStream([0x00, 0xBF, 0x70, 0x47], writable: false);
+            return Task.FromResult(stream);
+        }
+    }
+
+    private sealed class RecordingProcessRunner : IExternalProcessRunner
+    {
+        public List<ProcessSpec> Specifications { get; } = [];
+
+        public Task<ProcessResult> RunAsync(
+            ProcessSpec specification,
+            CancellationToken cancellationToken = default)
+        {
+            Specifications.Add(specification);
+            const string output =
+                "[{\"offset\":1048576,\"size\":4,\"bytes\":\"00bf7047\",\"opcode\":\"nop\"," +
+                "\"disasm\":\"nop\",\"family\":\"cpu\",\"type\":\"nop\"}]";
+            return Task.FromResult(new ProcessResult(
+                0,
+                output,
+                string.Empty,
+                TimeSpan.FromMilliseconds(1),
+                false));
+        }
     }
 
     private sealed class UnusedStaticAnalyzer : IStaticAnalyzer

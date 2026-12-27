@@ -1,5 +1,6 @@
 using ArcProbe.Adapters.Gdb;
 using ArcProbe.Adapters.Processes;
+using ArcProbe.Adapters.Rizin;
 using ArcProbe.Application.UseCases;
 using ArcProbe.Application.Workspace;
 using ArcProbe.Domain.Contracts;
@@ -20,7 +21,8 @@ public sealed class ApplicationServices
         IXrefQuery xrefQuery,
         Func<ExternalToolPaths, IStaticAnalyzer> staticAnalyzerFactory,
         Func<GdbStubSettings, IDynamicProbe> dynamicProbeFactory,
-        Func<string, CancellationToken, Task<byte[]>>? ipsReader = null)
+        Func<string, CancellationToken, Task<byte[]>>? ipsReader = null,
+        IXrefDiffQuery? xrefDiffQuery = null)
     {
         ArgumentNullException.ThrowIfNull(workspaceLoader);
         ArgumentNullException.ThrowIfNull(baseVfs);
@@ -31,8 +33,9 @@ public sealed class ApplicationServices
 
         WorkspaceLoader = workspaceLoader;
         BaseVfs = baseVfs;
-        LintWorkspace = new LintWorkspaceUseCase(workspaceLoader, inspectors);
+        LintWorkspace = new LintWorkspaceUseCase(workspaceLoader, inspectors, ipsReader);
         QueryXref = new QueryXrefUseCase(xrefQuery);
+        CompareXref = xrefDiffQuery is null ? null : new CompareXrefUseCase(xrefDiffQuery);
         AnalyzeStaticFunction = new AnalyzeStaticFunctionUseCase(
             workspaceLoader,
             staticAnalyzerFactory,
@@ -47,6 +50,8 @@ public sealed class ApplicationServices
     public LintWorkspaceUseCase LintWorkspace { get; }
 
     public QueryXrefUseCase QueryXref { get; }
+
+    public CompareXrefUseCase? CompareXref { get; }
 
     public AnalyzeStaticFunctionUseCase AnalyzeStaticFunction { get; }
 
@@ -66,7 +71,9 @@ public sealed class ApplicationServices
         var workspaceLoader = new WorkspaceProfileLoader();
         var inspectors = new IInspector[] { new CfgBinInspector() };
         var databasePath = Path.Combine(profile.Paths.CacheDir, "xref.db");
-        var xrefQuery = new XrefQueryService(new XrefDatabase(databasePath));
+        var database = new XrefDatabase(databasePath);
+        var xrefQuery = new XrefQueryService(database);
+        var xrefDiffQuery = new XrefDiffService(database);
         var sessionFactory = processSessionFactory ?? new ExternalProcessRunner();
         return new ApplicationServices(
             workspaceLoader,
@@ -75,6 +82,26 @@ public sealed class ApplicationServices
             xrefQuery,
             staticAnalyzerFactory,
             settings => CreateDynamicProbe(profile, settings, sessionFactory),
+            ipsReader,
+            xrefDiffQuery);
+    }
+
+    public static ApplicationServices CreateProductionWithRizin(
+        WorkspaceProfile profile,
+        IReadOnlyVfs baseVfs,
+        IExternalProcessRunner? externalProcessRunner = null,
+        IExternalProcessSessionFactory? processSessionFactory = null,
+        Func<string, CancellationToken, Task<byte[]>>? ipsReader = null)
+    {
+        ArgumentNullException.ThrowIfNull(profile);
+        ArgumentNullException.ThrowIfNull(baseVfs);
+
+        var runner = externalProcessRunner ?? new ExternalProcessRunner();
+        return CreateProduction(
+            profile,
+            baseVfs,
+            tools => CreateRizinStaticAnalyzer(tools, runner),
+            processSessionFactory,
             ipsReader);
     }
 
@@ -94,5 +121,16 @@ public sealed class ApplicationServices
         return new GdbOneShotProbe(
             adapter,
             TimeSpan.FromSeconds(settings.DefaultTimeoutSec));
+    }
+
+    private static IStaticAnalyzer CreateRizinStaticAnalyzer(
+        ExternalToolPaths tools,
+        IExternalProcessRunner processRunner)
+    {
+        var executablePath = tools.RizinExe
+            ?? throw new InvalidOperationException(
+                "The workspace profile does not configure externalTools.rizinExe.");
+        return new RizinStaticAnalyzer(
+            new RizinCliAdapter(executablePath, processRunner));
     }
 }

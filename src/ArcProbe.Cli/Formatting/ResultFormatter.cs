@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
+using ArcProbe.Xref.Queries;
 
 namespace ArcProbe.Cli.Formatting;
 
@@ -30,25 +31,15 @@ public sealed class ResultFormatter
         };
     }
 
-    public string Format(
-        XrefQueryResult baseResult,
-        XrefQueryResult targetResult,
-        OutputFormat format)
+    public string Format(XrefDiffResult result, OutputFormat format)
     {
-        ArgumentNullException.ThrowIfNull(baseResult);
-        ArgumentNullException.ThrowIfNull(targetResult);
+        ArgumentNullException.ThrowIfNull(result);
 
         return format switch
         {
-            OutputFormat.Json => JsonSerializer.Serialize(
-                new
-                {
-                    @base = ToXrefJson(baseResult),
-                    target = ToXrefJson(targetResult),
-                },
-                JsonOptions),
-            OutputFormat.Table => FormatXrefTable(baseResult, targetResult),
-            OutputFormat.Markdown => FormatXrefMarkdown(baseResult, targetResult),
+            OutputFormat.Json => JsonSerializer.Serialize(ToXrefDiffJson(result), JsonOptions),
+            OutputFormat.Table => FormatXrefDiffTable(result),
+            OutputFormat.Markdown => FormatXrefDiffMarkdown(result),
             _ => throw new ArgumentOutOfRangeException(nameof(format), format, "Unsupported output format."),
         };
     }
@@ -141,21 +132,77 @@ public sealed class ResultFormatter
         return builder.ToString().TrimEnd();
     }
 
-    private static string FormatXrefTable(XrefQueryResult baseResult, XrefQueryResult targetResult)
+    private static string FormatXrefDiffTable(XrefDiffResult result)
     {
         var builder = new StringBuilder();
-        AppendXrefSection(builder, "BASE", baseResult);
+        builder.Append("MISSING EDGES: ").AppendLine(result.MissingEdges.Count.ToString(CultureInfo.InvariantCulture));
+        if (result.MissingEdges.Count > 0)
+        {
+            AppendTable(
+                builder,
+                ["SourceId", "TargetId", "Relation", "Target", "BaseSourceUri", "TargetSourceUri", "ArgumentsJson"],
+                OrderMissingEdges(result).Select(edge => new[]
+                {
+                    edge.Edge.SourceId,
+                    edge.Edge.TargetId,
+                    edge.Edge.Relation,
+                    $"{edge.TargetKind}:{edge.TargetDomainKey}",
+                    edge.BaseSourceUri,
+                    edge.TargetSourceUri ?? string.Empty,
+                    edge.Edge.ArgumentsJson,
+                }));
+        }
+
         builder.AppendLine();
-        AppendXrefSection(builder, "TARGET", targetResult);
+        AppendInputHashesTable(builder, result.InputSha256);
         return builder.ToString().TrimEnd();
     }
 
-    private static string FormatXrefMarkdown(XrefQueryResult baseResult, XrefQueryResult targetResult)
+    private static string FormatXrefDiffMarkdown(XrefDiffResult result)
     {
         var builder = new StringBuilder();
         builder.AppendLine("# ArcProbe xref compare");
-        AppendXrefMarkdownSection(builder, "Base", baseResult);
-        AppendXrefMarkdownSection(builder, "Target", targetResult);
+        builder.AppendLine();
+        builder.AppendLine("## Missing edges");
+        builder.AppendLine();
+        if (result.MissingEdges.Count == 0)
+        {
+            builder.AppendLine("No missing edges.");
+        }
+        else
+        {
+            AppendMarkdownTable(
+                builder,
+                ["Source ID", "Target ID", "Relation", "Target", "Base source", "Target source", "Arguments"],
+                OrderMissingEdges(result).Select(edge => new[]
+                {
+                    edge.Edge.SourceId,
+                    edge.Edge.TargetId,
+                    edge.Edge.Relation,
+                    $"{edge.TargetKind}:{edge.TargetDomainKey}",
+                    edge.BaseSourceUri,
+                    edge.TargetSourceUri ?? string.Empty,
+                    edge.Edge.ArgumentsJson,
+                }));
+        }
+
+        builder.AppendLine();
+        builder.AppendLine("## Input SHA-256");
+        builder.AppendLine();
+        if (result.InputSha256.Count == 0)
+        {
+            builder.AppendLine("No input hashes.");
+        }
+        else
+        {
+            AppendMarkdownTable(
+                builder,
+                ["Input", "SHA-256"],
+                result.InputSha256
+                    .OrderBy(item => item.Key, StringComparer.Ordinal)
+                    .Select(item => new[] { item.Key, item.Value }));
+        }
+
         return builder.ToString().TrimEnd();
     }
 
@@ -466,6 +513,52 @@ public sealed class ResultFormatter
             inputSha256 = SortDictionary(result.InputSha256),
         };
 
+    private static object ToXrefDiffJson(XrefDiffResult result) =>
+        new
+        {
+            missingEdges = OrderMissingEdges(result).Select(edge => new
+            {
+                sourceId = edge.Edge.SourceId,
+                targetId = edge.Edge.TargetId,
+                relation = edge.Edge.Relation,
+                argumentsJson = edge.Edge.ArgumentsJson,
+                targetKind = edge.TargetKind,
+                targetDomainKey = edge.TargetDomainKey,
+                baseSourceUri = edge.BaseSourceUri,
+                targetSourceUri = edge.TargetSourceUri,
+            }),
+            inputSha256 = SortDictionary(result.InputSha256),
+        };
+
+    private static IEnumerable<XrefDiffEdge> OrderMissingEdges(XrefDiffResult result) =>
+        result.MissingEdges
+            .OrderBy(edge => edge.BaseSourceUri, StringComparer.Ordinal)
+            .ThenBy(edge => edge.Edge.Relation, StringComparer.Ordinal)
+            .ThenBy(edge => edge.TargetDomainKey, StringComparer.Ordinal)
+            .ThenBy(edge => edge.TargetKind, StringComparer.Ordinal)
+            .ThenBy(edge => edge.Edge.ArgumentsJson, StringComparer.Ordinal)
+            .ThenBy(edge => edge.Edge.SourceId, StringComparer.Ordinal)
+            .ThenBy(edge => edge.Edge.TargetId, StringComparer.Ordinal);
+
+    private static void AppendInputHashesTable(
+        StringBuilder builder,
+        IReadOnlyDictionary<string, string> inputSha256)
+    {
+        builder.Append("INPUT SHA-256: ").AppendLine(inputSha256.Count.ToString(CultureInfo.InvariantCulture));
+        if (inputSha256.Count == 0)
+        {
+            builder.AppendLine("No input hashes.");
+            return;
+        }
+
+        AppendTable(
+            builder,
+            ["Input", "SHA-256"],
+            inputSha256
+                .OrderBy(item => item.Key, StringComparer.Ordinal)
+                .Select(item => new[] { item.Key, item.Value }));
+    }
+
     private static object ToStaticJson(StaticAnalysisResult result) =>
         new
         {
@@ -577,7 +670,11 @@ public sealed class ResultFormatter
     }
 
     private static string TableValue(string? value) =>
-        (value ?? string.Empty).ReplaceLineEndings(" ").Trim();
+        (value ?? string.Empty)
+            .Replace("\\", "\\\\", StringComparison.Ordinal)
+            .Replace("|", "\\|", StringComparison.Ordinal)
+            .ReplaceLineEndings(" ")
+            .Trim();
 
     private static string MarkdownValue(string? value) =>
         (value ?? string.Empty)

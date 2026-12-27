@@ -5,7 +5,7 @@ using ArcProbe.Xref.Storage;
 
 namespace ArcProbe.Xref.Queries;
 
-public sealed class XrefDiffService
+public sealed class XrefDiffService : IXrefDiffQuery
 {
     private readonly XrefDatabase _database;
 

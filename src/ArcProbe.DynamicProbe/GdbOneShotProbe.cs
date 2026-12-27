@@ -58,6 +58,7 @@ public sealed class GdbOneShotProbe : IDynamicProbe
     {
         ArgumentNullException.ThrowIfNull(spec);
         ValidateSpec(spec);
+        var timeout = spec.Timeout ?? _timeout;
 
         var hits = new List<ProbeCaptureHit>();
         var diagnostics = new List<Diagnostic>();
@@ -66,7 +67,7 @@ public sealed class GdbOneShotProbe : IDynamicProbe
         Exception? cleanupFailure = null;
         var timedOut = false;
 
-        using var timeoutSource = new CancellationTokenSource(_timeout);
+        using var timeoutSource = new CancellationTokenSource(timeout);
         using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             timeoutSource.Token);
@@ -121,7 +122,7 @@ public sealed class GdbOneShotProbe : IDynamicProbe
                 "GDB_TIMEOUT",
                 DiagnosticSeverity.Error,
                 "GDB/MI capture",
-                $"Breakpoint hit within {_timeout.TotalMilliseconds:F0} ms",
+                $"Breakpoint hit within {timeout.TotalMilliseconds:F0} ms",
                 "No matching stop event arrived before the timeout.",
                 "Confirm the target is running and the breakpoint condition can match."));
         }

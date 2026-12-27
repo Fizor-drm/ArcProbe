@@ -2,6 +2,8 @@ using System.Diagnostics;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.Vfs.Archives;
+using ArcProbe.Vfs.ReadOnly;
 
 namespace ArcProbe.Application.UseCases;
 
@@ -10,20 +12,55 @@ public sealed class LintWorkspaceUseCase
     private const string Operation = "workspace lint";
     private readonly IWorkspaceLoader _workspaceLoader;
     private readonly IReadOnlyList<IInspector> _inspectors;
+    private readonly Func<string, CancellationToken, Task<byte[]>> _ipsReader;
 
     public LintWorkspaceUseCase(
         IWorkspaceLoader workspaceLoader,
-        IEnumerable<IInspector> inspectors)
+        IEnumerable<IInspector> inspectors,
+        Func<string, CancellationToken, Task<byte[]>>? ipsReader = null)
     {
         ArgumentNullException.ThrowIfNull(workspaceLoader);
         ArgumentNullException.ThrowIfNull(inspectors);
 
         _workspaceLoader = workspaceLoader;
         _inspectors = Array.AsReadOnly(inspectors.ToArray());
+        _ipsReader = ipsReader ?? File.ReadAllBytesAsync;
         if (_inspectors.Any(inspector => inspector is null))
         {
             throw new ArgumentException("Configured inspectors cannot be null.", nameof(inspectors));
         }
+    }
+
+    public async Task<DiagnosticResult> ExecuteAsync(
+        LintWorkspaceRequest request,
+        IReadOnlyVfs baseVfs,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.ProfilePath);
+        ArgumentException.ThrowIfNullOrWhiteSpace(request.TargetPath);
+        ArgumentNullException.ThrowIfNull(baseVfs);
+
+        var stopwatch = Stopwatch.StartNew();
+        WorkspaceContext workspace;
+        try
+        {
+            workspace = await _workspaceLoader.LoadAsync(request.ProfilePath, cancellationToken);
+        }
+        catch (Exception exception) when (UseCaseDiagnostics.TryMap(
+            exception,
+            Operation,
+            out var diagnostic))
+        {
+            return DiagnosticResult.From(stopwatch.Elapsed, [diagnostic!]);
+        }
+
+        return await ExecuteRequestCoreAsync(
+            workspace,
+            baseVfs,
+            request,
+            stopwatch,
+            cancellationToken);
     }
 
     public async Task<DiagnosticResult> ExecuteAsync(
@@ -75,10 +112,10 @@ public sealed class LintWorkspaceUseCase
             cancellationToken);
     }
 
-    private async Task<DiagnosticResult> ExecuteCoreAsync(
+    private async Task<DiagnosticResult> ExecuteRequestCoreAsync(
         WorkspaceContext workspace,
-        IReadOnlyVfs vfs,
-        string targetVirtualPath,
+        IReadOnlyVfs baseVfs,
+        LintWorkspaceRequest request,
         Stopwatch stopwatch,
         CancellationToken cancellationToken)
     {
@@ -86,25 +123,21 @@ public sealed class LintWorkspaceUseCase
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var context = new InspectionContext(workspace, vfs, targetVirtualPath);
-            foreach (var inspector in _inspectors)
+            var target = await ResolveTargetAsync(request.TargetPath, baseVfs, cancellationToken);
+            var ipsPath = request.IpsPath ?? workspace.Profile.Paths.ModCodeIpsPath;
+            var overlay = await WorkspaceIpsOverlay.CreateAsync(
+                target.Vfs,
+                ipsPath,
+                _ipsReader,
+                cancellationToken);
+            foreach (var virtualPath in target.VirtualPaths)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                try
-                {
-                    diagnostics.AddRange(await inspector.InspectAsync(context, cancellationToken));
-                }
-                catch (Exception exception) when (UseCaseDiagnostics.TryMap(
-                    exception,
-                    Operation,
-                    out var diagnostic))
-                {
-                    diagnostics.Add(diagnostic!);
-                    if (diagnostic!.Code == UseCaseDiagnostics.CancellationCode)
-                    {
-                        break;
-                    }
-                }
+                await InspectPathAsync(
+                    workspace,
+                    overlay.Vfs,
+                    virtualPath,
+                    diagnostics,
+                    cancellationToken);
             }
         }
         catch (Exception exception) when (UseCaseDiagnostics.TryMap(
@@ -117,4 +150,119 @@ public sealed class LintWorkspaceUseCase
 
         return DiagnosticResult.From(stopwatch.Elapsed, diagnostics);
     }
+
+    private async Task<DiagnosticResult> ExecuteCoreAsync(
+        WorkspaceContext workspace,
+        IReadOnlyVfs vfs,
+        string targetVirtualPath,
+        Stopwatch stopwatch,
+        CancellationToken cancellationToken)
+    {
+        var diagnostics = new List<Diagnostic>();
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await InspectPathAsync(
+                workspace,
+                vfs,
+                targetVirtualPath,
+                diagnostics,
+                cancellationToken);
+        }
+        catch (Exception exception) when (UseCaseDiagnostics.TryMap(
+            exception,
+            Operation,
+            out var diagnostic))
+        {
+            diagnostics.Add(diagnostic!);
+        }
+
+        return DiagnosticResult.From(stopwatch.Elapsed, diagnostics);
+    }
+
+    private async Task InspectPathAsync(
+        WorkspaceContext workspace,
+        IReadOnlyVfs vfs,
+        string virtualPath,
+        List<Diagnostic> diagnostics,
+        CancellationToken cancellationToken)
+    {
+        var context = new InspectionContext(workspace, vfs, virtualPath);
+        foreach (var inspector in _inspectors)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            try
+            {
+                diagnostics.AddRange(await inspector.InspectAsync(context, cancellationToken));
+            }
+            catch (Exception exception) when (UseCaseDiagnostics.TryMap(
+                exception,
+                Operation,
+                out var diagnostic))
+            {
+                diagnostics.Add(diagnostic!);
+                if (diagnostic!.Code == UseCaseDiagnostics.CancellationCode)
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static async Task<ResolvedLintTarget> ResolveTargetAsync(
+        string targetPath,
+        IReadOnlyVfs baseVfs,
+        CancellationToken cancellationToken)
+    {
+        if (!File.Exists(targetPath))
+        {
+            return new ResolvedLintTarget(baseVfs, [targetPath]);
+        }
+
+        var bytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
+        if (IsArchive(bytes))
+        {
+            IArchiveDirectory archive = bytes.AsSpan(0, 4).SequenceEqual("XPCK"u8)
+                ? new XpckVfsReader(bytes)
+                : new Arc0VfsReader(bytes);
+            return new ResolvedLintTarget(archive, SelectArchivePaths(archive.VirtualPaths));
+        }
+
+        var virtualPath = Path.GetFileName(targetPath);
+        if (string.IsNullOrWhiteSpace(virtualPath))
+        {
+            virtualPath = "target";
+        }
+
+        return new ResolvedLintTarget(
+            new MemoryReadOnlyVfs(new Dictionary<string, byte[]>(StringComparer.Ordinal)
+            {
+                [virtualPath] = bytes,
+            }),
+            [virtualPath]);
+    }
+
+    private static IReadOnlyList<string> SelectArchivePaths(IReadOnlyList<string> paths)
+    {
+        var cfgBinPaths = paths
+            .Where(path => Path.GetFileName(path).EndsWith("cfg.bin", StringComparison.OrdinalIgnoreCase))
+            .OrderBy(path => path, StringComparer.Ordinal)
+            .ToArray();
+        if (cfgBinPaths.Length > 0)
+        {
+            return Array.AsReadOnly(cfgBinPaths);
+        }
+
+        return paths.Count == 1
+            ? Array.AsReadOnly([paths[0]])
+            : Array.AsReadOnly(Array.Empty<string>());
+    }
+
+    private static bool IsArchive(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= 4 &&
+        (bytes[..4].SequenceEqual("ARC0"u8) || bytes[..4].SequenceEqual("XPCK"u8));
+
+    private sealed record ResolvedLintTarget(
+        IReadOnlyVfs Vfs,
+        IReadOnlyList<string> VirtualPaths);
 }

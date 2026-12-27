@@ -19,7 +19,8 @@ public sealed record ProbeSpec
         int maxHits,
         IEnumerable<string> registers,
         IEnumerable<MemoryDumpSpec> memoryDumps,
-        bool captureReturn)
+        bool captureReturn,
+        TimeSpan? timeout = null)
     {
         TargetAddress = targetAddress;
         InstructionSet = instructionSet;
@@ -28,6 +29,12 @@ public sealed record ProbeSpec
         Registers = ContractCollections.Copy(registers, nameof(registers));
         MemoryDumps = ContractCollections.Copy(memoryDumps, nameof(memoryDumps));
         CaptureReturn = captureReturn;
+        if (timeout is not null && timeout <= TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(nameof(timeout), timeout, "The probe timeout must be positive.");
+        }
+
+        Timeout = timeout;
     }
 
     public Address3DS TargetAddress { get; }
@@ -43,6 +50,8 @@ public sealed record ProbeSpec
     public IReadOnlyList<MemoryDumpSpec> MemoryDumps { get; }
 
     public bool CaptureReturn { get; }
+
+    public TimeSpan? Timeout { get; }
 }
 
 public enum ProbeInstructionSet

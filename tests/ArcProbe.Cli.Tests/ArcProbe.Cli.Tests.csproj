@@ -22,6 +22,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\ArcProbe.Cli\ArcProbe.Cli.csproj" />
+    <ProjectReference Include="..\ArcProbe.Tests.Synthetic\ArcProbe.Tests.Synthetic.csproj" />
   </ItemGroup>
 
 </Project>

@@ -2,14 +2,13 @@ using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
-using ArcProbe.Vfs.Ips;
-using ArcProbe.Vfs.ReadOnly;
 
 namespace ArcProbe.Application.UseCases;
 
 public sealed class AnalyzeStaticFunctionUseCase
 {
     public const string CodeVirtualPath = "code.bin";
+    private const uint CodeSegmentVirtualAddress = 0x00100000;
     private const string Operation = "static function analysis";
 
     private readonly IWorkspaceLoader _workspaceLoader;
@@ -107,69 +106,40 @@ public sealed class AnalyzeStaticFunctionUseCase
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var overlay = await CreateOverlayAsync(workspace, baseVfs, cancellationToken);
+        var overlay = await WorkspaceIpsOverlay.CreateAsync(
+            baseVfs,
+            workspace.Profile.Paths.ModCodeIpsPath,
+            _ipsReader,
+            cancellationToken);
+        var codeLength = overlay.OriginalCodeBytes.Length > 0
+            ? overlay.OriginalCodeBytes.Length
+            : await ReadCodeLengthAsync(overlay.Vfs, cancellationToken);
         var analyzer = _analyzerFactory(workspace.Profile.ExternalTools)
             ?? throw new InvalidOperationException("The static analyzer factory returned null.");
         var request = new StaticFunctionRequest(
             virtualAddress,
-            overlay,
+            overlay.Vfs,
             includeDecompilation,
-            immediateSearchValues);
+            immediateSearchValues,
+            [
+                new StaticMemorySegment(
+                    0,
+                    Address3DS.FromUInt32(CodeSegmentVirtualAddress),
+                    codeLength),
+            ]);
         return await analyzer.AnalyzeAsync(request, cancellationToken);
-    }
-
-    private async Task<IReadOnlyVfs> CreateOverlayAsync(
-        WorkspaceContext workspace,
-        IReadOnlyVfs baseVfs,
-        CancellationToken cancellationToken)
-    {
-        var ipsPath = workspace.Profile.Paths.ModCodeIpsPath;
-        if (ipsPath is null)
-        {
-            return new OverlayReadOnlyVfs(
-                baseVfs,
-                new Dictionary<string, byte[]>(StringComparer.Ordinal));
-        }
-
-        var patchBytes = await _ipsReader(ipsPath, cancellationToken);
-        var records = IpsParser.Parse(patchBytes);
-        var originalBytes = await ReadAllBytesAsync(baseVfs, CodeVirtualPath, cancellationToken);
-        if (originalBytes.Length == 0)
-        {
-            throw new InvalidDataException("IPS-FORMAT: The code image must not be empty when applying a patch.");
-        }
-
-        var memoryMap = new IpsMemoryMap(
-            [new MemorySegment(0, Address3DS.FromUInt32(0), originalBytes)],
-            records);
-        if (memoryMap.Diagnostics.Count > 0)
-        {
-            var diagnostic = memoryMap.Diagnostics[0];
-            throw new ApplicationOperationException(
-                diagnostic,
-                new InvalidDataException($"{diagnostic.Code}: {diagnostic.Actual}"));
-        }
-
-        var patchedBytes = memoryMap.ReadBytes(Address3DS.FromUInt32(0), originalBytes.Length);
-        return new OverlayReadOnlyVfs(
-            baseVfs,
-            new Dictionary<string, byte[]>(StringComparer.Ordinal)
-            {
-                [CodeVirtualPath] = patchedBytes,
-            });
-    }
-
-    private static async Task<byte[]> ReadAllBytesAsync(
-        IReadOnlyVfs vfs,
-        string virtualPath,
-        CancellationToken cancellationToken)
-    {
-        await using var stream = await vfs.OpenReadAsync(virtualPath, cancellationToken);
-        using var buffer = new MemoryStream();
-        await stream.CopyToAsync(buffer, cancellationToken);
-        return buffer.ToArray();
     }
 
     private static Task<byte[]> ReadIpsFileAsync(string path, CancellationToken cancellationToken) =>
         File.ReadAllBytesAsync(path, cancellationToken);
+
+    private static async Task<int> ReadCodeLengthAsync(
+        IReadOnlyVfs vfs,
+        CancellationToken cancellationToken)
+    {
+        await using var stream = await vfs.OpenReadAsync(CodeVirtualPath, cancellationToken);
+        using var buffer = new MemoryStream();
+        await stream.CopyToAsync(buffer, cancellationToken);
+        return checked((int)buffer.Length);
+    }
 }
