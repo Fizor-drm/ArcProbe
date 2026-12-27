@@ -57,6 +57,31 @@ public sealed class XrefDiffServiceTests
             result.MissingEdges.Select(edge => (edge.Edge.Relation, edge.TargetDomainKey)));
     }
 
+    [Fact]
+    public async Task CompareAsyncAppliesNativeTableInclusionToBothGraphs()
+    {
+        using var fixture = await DiffFixture.CreateAsync(includeNativeLookup: true);
+        var baseQuery = new XrefQuery("1626", "battle_command", IncludeNativeTables: true);
+
+        var targetExcluded = await fixture.Service.CompareAsync(
+            baseQuery,
+            new XrefQuery("1761", "battle_command", IncludeNativeTables: false),
+            ["lookup_table"],
+            CancellationToken.None);
+        var bothIncluded = await fixture.Service.CompareAsync(
+            baseQuery,
+            new XrefQuery("1761", "battle_command", IncludeNativeTables: true),
+            ["lookup_table"],
+            CancellationToken.None);
+
+        var missing = Assert.Single(targetExcluded.MissingEdges);
+        Assert.Equal("LookupTable", missing.Edge.Relation);
+        Assert.Equal("500", missing.TargetDomainKey);
+        Assert.Equal("synthetic://commands/1626.cfg", missing.BaseSourceUri);
+        Assert.Equal("synthetic://commands/1761.cfg", missing.TargetSourceUri);
+        Assert.Empty(bothIncluded.MissingEdges);
+    }
+
     private sealed class DiffFixture : IDisposable
     {
         private DiffFixture(XrefDiffService service, string directoryPath)
@@ -71,7 +96,8 @@ public sealed class XrefDiffServiceTests
 
         public static async Task<DiffFixture> CreateAsync(
             bool includeSecondMissingEffect = false,
-            bool includeMultipleMissingEdges = false)
+            bool includeMultipleMissingEdges = false,
+            bool includeNativeLookup = false)
         {
             var directoryPath = Path.Combine(
                 Path.GetTempPath(),
@@ -115,6 +141,13 @@ public sealed class XrefDiffServiceTests
                 nodes.Add(Node("effect:302", "EffectArchive", "302", "synthetic://effects/302.arc"));
                 edges.Add(new XrefEdge("command:1626", "effect:302", "Effect", "{\"slot\":3}"));
                 edges.Add(new XrefEdge("command:1626", "effect:301", "Effect", "{\"slot\":2}"));
+            }
+
+            if (includeNativeLookup)
+            {
+                nodes.Add(Node("native:500", "NativeCode", "500", "synthetic://native/500.bin"));
+                edges.Add(new XrefEdge("command:1626", "native:500", "LookupTable", "{}"));
+                edges.Add(new XrefEdge("command:1761", "native:500", "LookupTable", "{}"));
             }
 
             var snapshot = new XrefSnapshot(

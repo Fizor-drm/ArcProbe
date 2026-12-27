@@ -51,13 +51,13 @@ public sealed class XrefDiffService
         var targetEdgeSignatures = state.Edges
             .Where(edge => targetNode is not null &&
                            string.Equals(edge.Source.IdentityKey, targetNode.IdentityKey, StringComparison.Ordinal))
+            .Where(edge => IsIncludedByQuery(edge, targetQuery))
             .Select(CreateSignature)
             .ToHashSet();
         var missingEdges = state.Edges
             .Where(edge => string.Equals(edge.Source.IdentityKey, baseNode.IdentityKey, StringComparison.Ordinal))
             .Where(edge => relationFilter is null || relationFilter.Contains(edge.RelationKey))
-            .Where(edge => baseQuery.IncludeNativeTables ||
-                           !string.Equals(edge.RelationKey, "lookuptable", StringComparison.Ordinal))
+            .Where(edge => IsIncludedByQuery(edge, baseQuery))
             .Where(edge => !targetEdgeSignatures.Contains(CreateSignature(edge)))
             .Select(edge => new XrefDiffEdge(
                 edge.Edge,
@@ -107,6 +107,10 @@ public sealed class XrefDiffService
             edge.Target.KindKey,
             edge.Target.Node.DomainKey,
             edge.Edge.ArgumentsJson);
+
+    private static bool IsIncludedByQuery(XrefStoredEdge edge, XrefQuery query) =>
+        query.IncludeNativeTables ||
+        !string.Equals(edge.RelationKey, "lookuptable", StringComparison.Ordinal);
 
     private readonly record struct DiffEdgeSignature(
         string RelationKey,
