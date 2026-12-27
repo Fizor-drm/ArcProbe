@@ -505,10 +505,10 @@ public sealed class ResultFormatter
     private static string FormatUiTraceTable(UiTraceResult result, string? comparisonPath)
     {
         var builder = new StringBuilder();
-        builder.Append("TEXTURE: ").AppendLine(result.RequestedTextureName);
+        builder.Append("TEXTURE: ").AppendLine(TableValue(result.RequestedTextureName));
         builder.Append("CELL: ").AppendLine(FormatOptionalCell(result.RequestedCell));
         builder.Append("COMPARISON: ").AppendLine(
-            string.IsNullOrWhiteSpace(comparisonPath) ? "(none)" : comparisonPath);
+            TableValue(string.IsNullOrWhiteSpace(comparisonPath) ? "(none)" : comparisonPath));
         builder.Append("LAYOUTS: ")
             .AppendLine(result.Layouts.Count.ToString(CultureInfo.InvariantCulture));
         if (result.Layouts.Count > 0)

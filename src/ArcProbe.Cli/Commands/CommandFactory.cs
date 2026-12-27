@@ -176,10 +176,10 @@ public static class CommandFactory
         var textureOption = new Option<string>(
             "--texture",
             "Texture name or CRC32 to trace.");
-        var cellXOption = new Option<string>(
+        var cellXOption = new Option<int?>(
             "--cell-x",
             "Optional non-negative atlas cell X coordinate.");
-        var cellYOption = new Option<string>(
+        var cellYOption = new Option<int?>(
             "--cell-y",
             "Optional non-negative atlas cell Y coordinate.");
         var compareIndependentOption = new Option<string>(
@@ -212,47 +212,18 @@ public static class CommandFactory
                 return;
             }
 
-            var cellXValue = context.ParseResult.GetValueForOption(cellXOption);
-            var cellYValue = context.ParseResult.GetValueForOption(cellYOption);
-            if ((cellXValue is null) != (cellYValue is null))
+            var cellX = context.ParseResult.GetValueForOption(cellXOption);
+            var cellY = context.ParseResult.GetValueForOption(cellYOption);
+            if (cellX.HasValue != cellY.HasValue)
             {
                 WriteUsageError(
                     context,
                     format,
                     "--cell-x/--cell-y",
-                    cellXValue is null ? "--cell-y only" : "--cell-x only",
+                    cellX.HasValue ? "--cell-x only" : "--cell-y only",
                     "Supply both cell coordinates together or omit both.",
                     ExitCode.EnvironmentError);
                 return;
-            }
-
-            int? cellX = null;
-            int? cellY = null;
-            if (cellXValue is not null)
-            {
-                if (!int.TryParse(
-                        cellXValue,
-                        NumberStyles.Integer,
-                        CultureInfo.InvariantCulture,
-                        out var parsedCellX) ||
-                    !int.TryParse(
-                        cellYValue,
-                        NumberStyles.Integer,
-                        CultureInfo.InvariantCulture,
-                        out var parsedCellY))
-                {
-                    WriteUsageError(
-                        context,
-                        format,
-                        "--cell-x/--cell-y",
-                        $"{cellXValue},{cellYValue}",
-                        "Provide both cell coordinates as 32-bit integers.",
-                        ExitCode.EnvironmentError);
-                    return;
-                }
-
-                cellX = parsedCellX;
-                cellY = parsedCellY;
             }
 
             var comparisonPath = context.ParseResult.GetValueForOption(compareIndependentOption);

@@ -6,6 +6,7 @@ using ArcProbe.Application.Composition;
 using ArcProbe.Application.UseCases;
 using ArcProbe.Application.Workspace;
 using ArcProbe.Cli.Commands;
+using ArcProbe.Cli.Formatting;
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
@@ -125,6 +126,134 @@ public sealed class UiTraceCommandTests
         Assert.Contains("DIAGNOSTICS", table.Output, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void UiTraceTableEscapesMetadataValuesLikeOtherTableCells()
+    {
+        var result = new UiTraceResult(
+            "face|icon\\name\nline",
+            null,
+            [],
+            [],
+            []);
+        var formatter = new ResultFormatter();
+
+        var output = formatter.Format(
+            result,
+            OutputFormat.Table,
+            "baseline|path\\name\nline");
+
+        Assert.Contains(@"TEXTURE: face\|icon\\name line", output, StringComparison.Ordinal);
+        Assert.Contains(@"COMPARISON: baseline\|path\\name line", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UiTraceOmittedCellAndComparisonUseDefaultTableFormat()
+    {
+        await using var context = await UiTraceTestContext.CreateAsync();
+        var xref = new FixtureXrefQuery(context.Fixture);
+        var services = CreateServices(context.Fixture, xref, new RecordingXqAnalyzer());
+
+        var result = await InvokeAsync(
+            services,
+            context.Fixture,
+            format: null,
+            includeCell: false,
+            includeComparison: false);
+
+        Assert.Equal(0, result.ExitCode);
+        var query = Assert.Single(xref.Queries);
+        Assert.Null(query.RequestedCell);
+        Assert.StartsWith($"TEXTURE: {context.Fixture.TextureName}", result.Output, StringComparison.Ordinal);
+        Assert.Contains("CELL: (all)", result.Output, StringComparison.Ordinal);
+        Assert.Contains("COMPARISON: (none)", result.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("\"textureName\"", result.Output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task UiTraceEmitsCanonicallySortedSectionsForUnorderedXrefResults()
+    {
+        await using var context = await UiTraceTestContext.CreateAsync();
+        var fixture = context.Fixture;
+        var laterLayout = new UiLayoutReference(
+            $"arc0://ui-trace.fa/ui/z-{fixture.LayoutPath}",
+            Crc32Id.FromUInt32(fixture.TextureCrc32),
+            fixture.TextureName,
+            new UvRectangle(0, 0, 64, 32),
+            new CellCoordinate(fixture.CellX, fixture.CellY),
+            slotIndex: 3);
+        var earlierLayout = new UiLayoutReference(
+            $"arc0://ui-trace.fa/ui/a-{fixture.LayoutPath}",
+            Crc32Id.FromUInt32(fixture.TextureCrc32),
+            fixture.TextureName,
+            new UvRectangle(0, 0, 64, 32),
+            new CellCoordinate(fixture.CellX, fixture.CellY),
+            slotIndex: 3);
+        var laterCall = new XqCallReference(
+            fixture.ScriptUri,
+            "sub900",
+            "Zulu",
+            "sub901",
+            "Target",
+            sourceLine: 20);
+        var earlierCall = new XqCallReference(
+            fixture.ScriptUri,
+            "sub100",
+            "Alpha",
+            "sub101",
+            "Target",
+            sourceLine: 10);
+        var laterDiagnostic = new Diagnostic(
+            "Z-001",
+            DiagnosticSeverity.Warning,
+            "synthetic://z",
+            "expected",
+            "actual",
+            "remediation");
+        var earlierDiagnostic = new Diagnostic(
+            "A-001",
+            DiagnosticSeverity.Warning,
+            "synthetic://a",
+            "expected",
+            "actual",
+            "remediation");
+        var xref = new FixtureXrefQuery(
+            fixture,
+            layouts: [laterLayout, earlierLayout],
+            scriptCalls: [laterCall, earlierCall],
+            diagnostics: [laterDiagnostic, earlierDiagnostic]);
+        var services = CreateServices(fixture, xref, new RecordingXqAnalyzer());
+
+        var first = await InvokeAsync(
+            services,
+            fixture,
+            "json",
+            includeCell: false,
+            includeComparison: false);
+        var second = await InvokeAsync(
+            services,
+            fixture,
+            "json",
+            includeCell: false,
+            includeComparison: false);
+
+        Assert.Equal(0, first.ExitCode);
+        Assert.Equal(first.Output, second.Output);
+        using var document = JsonDocument.Parse(first.Output);
+        var root = document.RootElement;
+        Assert.Equal(
+            [earlierLayout.LayoutUri, laterLayout.LayoutUri],
+            root.GetProperty("layouts").EnumerateArray()
+                .Select(layout => layout.GetProperty("layoutUri").GetString()!));
+        Assert.Equal(
+            ["Alpha", "Zulu"],
+            root.GetProperty("scripts").EnumerateArray()
+                .Select(script => script.GetProperty("caller").GetString()!));
+        Assert.Equal(
+            ["A-001", "Z-001"],
+            root.GetProperty("diagnostics").EnumerateArray()
+                .Select(diagnostic => diagnostic.GetProperty("code").GetString()!));
+    }
+
     [Theory]
     [InlineData("--cell-x", "1")]
     [InlineData("--cell-y", "1")]
@@ -228,7 +357,7 @@ public sealed class UiTraceCommandTests
     private static async Task<CommandResult> InvokeAsync(
         ApplicationServices services,
         UiTraceFixture fixture,
-        string format,
+        string? format,
         bool includeCell,
         bool includeComparison)
     {
@@ -256,7 +385,11 @@ public sealed class UiTraceCommandTests
             arguments.AddRange(["--compare-independent", fixture.ComparisonPath]);
         }
 
-        arguments.AddRange(["--format", format]);
+        if (format is not null)
+        {
+            arguments.AddRange(["--format", format]);
+        }
+
         var root = CommandFactory.CreateRootCommand(services);
         var console = new TestConsole();
         var exitCode = await root.InvokeAsync(arguments.ToArray(), console);
@@ -302,10 +435,28 @@ public sealed class UiTraceCommandTests
         }
     }
 
-    private sealed class FixtureXrefQuery(
-        UiTraceFixture fixture,
-        Exception? failure = null) : IUiTraceXrefQuery
+    private sealed class FixtureXrefQuery : IUiTraceXrefQuery
     {
+        private readonly UiTraceFixture _fixture;
+        private readonly Exception? _failure;
+        private readonly IReadOnlyList<UiLayoutReference>? _layouts;
+        private readonly IReadOnlyList<XqCallReference>? _scriptCalls;
+        private readonly IReadOnlyList<Diagnostic>? _diagnostics;
+
+        public FixtureXrefQuery(
+            UiTraceFixture fixture,
+            Exception? failure = null,
+            IReadOnlyList<UiLayoutReference>? layouts = null,
+            IReadOnlyList<XqCallReference>? scriptCalls = null,
+            IReadOnlyList<Diagnostic>? diagnostics = null)
+        {
+            _fixture = fixture;
+            _failure = failure;
+            _layouts = layouts;
+            _scriptCalls = scriptCalls;
+            _diagnostics = diagnostics;
+        }
+
         public List<UiTraceXrefQuery> Queries { get; } = [];
 
         public Task<UiTraceXrefResult> QueryAsync(
@@ -314,25 +465,27 @@ public sealed class UiTraceCommandTests
         {
             cancellationToken.ThrowIfCancellationRequested();
             Queries.Add(query);
-            if (failure is not null)
+            if (_failure is not null)
             {
-                return Task.FromException<UiTraceXrefResult>(failure);
+                return Task.FromException<UiTraceXrefResult>(_failure);
             }
 
             return Task.FromResult(new UiTraceXrefResult(
+                _layouts ??
                 [
                     new UiLayoutReference(
-                        fixture.LayoutUri,
-                        Crc32Id.FromUInt32(fixture.TextureCrc32),
-                        fixture.TextureName,
+                        _fixture.LayoutUri,
+                        Crc32Id.FromUInt32(_fixture.TextureCrc32),
+                        _fixture.TextureName,
                         new UvRectangle(0, 0, 64, 32),
-                        new CellCoordinate(fixture.CellX, fixture.CellY),
+                        new CellCoordinate(_fixture.CellX, _fixture.CellY),
                         slotIndex: 3),
                 ],
-                [fixture.ScriptUri],
+                [_fixture.ScriptUri],
+                _scriptCalls ??
                 [
                     new XqCallReference(
-                        fixture.ScriptUri,
+                        _fixture.ScriptUri,
                         "sub100",
                         "OpenMenu",
                         "sub200",
@@ -340,7 +493,7 @@ public sealed class UiTraceCommandTests
                         sourceLine: 12,
                         arguments: ["slot", "cell"]),
                 ],
-                []));
+                _diagnostics ?? []));
         }
     }
 
