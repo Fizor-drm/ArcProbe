@@ -11,6 +11,9 @@ public sealed class ExpHeapParserTests
     private const uint LeadingFreePayloadSize = 0x004219ECu;
     private const uint InUseBlockStart = 0x08421A00u;
     private const uint InUseBlockSize = 0x00000120u;
+    private const uint InUsePayloadStart = 0x08421A14u;
+    private const uint LastInUseHeaderByte = 0x08421A13u;
+    private const uint LastInUsePayloadByte = 0x08421B33u;
     private const uint FreeBlockStart = 0x08421B34u;
     private const uint FreeBlockSize = 0x00000100u;
     private const uint CaptureEnd = 0x08421C48u;
@@ -28,7 +31,7 @@ public sealed class ExpHeapParserTests
         Assert.Equal(pointer, context.Pointer);
         Assert.Equal(Address3DS.FromUInt32(InUseBlockStart), context.BlockStart);
         Assert.Equal(InUseBlockSize, context.BlockSize);
-        Assert.Equal(0x00000040u, context.OffsetInStruct);
+        Assert.Equal(0x0000002Cu, context.OffsetInStruct);
         Assert.Equal("DU", context.Signature);
         Assert.Equal(ExpHeapAllocationState.InUse, context.AllocationState);
         Assert.True(context.IsInUse);
@@ -45,7 +48,7 @@ public sealed class ExpHeapParserTests
     public void FindContainingBlock_FreeBlock_ReturnsFreeAllocationState()
     {
         var capture = CreateValidCapture();
-        var pointer = Address3DS.FromUInt32(FreeBlockStart + 0x20u);
+        var pointer = Address3DS.FromUInt32(0x08421B68u);
 
         var context = ExpHeapParser.FindContainingBlock(capture, pointer);
 
@@ -57,6 +60,77 @@ public sealed class ExpHeapParserTests
         Assert.Equal(ExpHeapAllocationState.Free, context.AllocationState);
         Assert.False(context.IsInUse);
         Assert.True(context.IsFree);
+    }
+
+    [Fact]
+    public void FindContainingBlock_PointerInHeader_ReturnsNotFoundHeaderDiagnostic()
+    {
+        var capture = CreateSingleBlockCapture();
+        var pointer = Address3DS.FromUInt32(LastInUseHeaderByte);
+
+        var context = ExpHeapParser.FindContainingBlock(
+            capture,
+            pointer,
+            Address3DS.FromUInt32(InUseBlockStart));
+
+        Assert.Equal(HeapPointerContextStatus.NotFound, context.Status);
+        Assert.False(context.IsFound);
+        Assert.Equal(
+            ExpHeapDiagnosticCodes.PointerInHeader,
+            Assert.Single(context.Diagnostics).Code);
+    }
+
+    [Fact]
+    public void FindContainingBlock_FirstPayloadByte_ReturnsOffsetZero()
+    {
+        var capture = CreateSingleBlockCapture();
+        var pointer = Address3DS.FromUInt32(InUsePayloadStart);
+
+        var context = ExpHeapParser.FindContainingBlock(
+            capture,
+            pointer,
+            Address3DS.FromUInt32(InUseBlockStart));
+
+        Assert.Equal(HeapPointerContextStatus.Found, context.Status);
+        Assert.Equal(pointer, context.Pointer);
+        Assert.Equal(0u, context.OffsetInStruct);
+    }
+
+    [Fact]
+    public void FindContainingBlock_LastPayloadByte_ReturnsLastPayloadOffset()
+    {
+        var capture = CreateSingleBlockCapture();
+        var pointer = Address3DS.FromUInt32(LastInUsePayloadByte);
+
+        var context = ExpHeapParser.FindContainingBlock(
+            capture,
+            pointer,
+            Address3DS.FromUInt32(InUseBlockStart));
+
+        Assert.Equal(HeapPointerContextStatus.Found, context.Status);
+        Assert.Equal(pointer, context.Pointer);
+        Assert.Equal(InUseBlockSize - 1, context.OffsetInStruct);
+    }
+
+    [Fact]
+    public void FindContainingBlock_FirstByteAfterPayload_IsNotPartOfPreviousBlock()
+    {
+        var capture = new SyntheticExpHeapBuilder(InUseBlockStart)
+            .AddBlock(InUseBlockStart, "DU", InUseBlockSize)
+            .AddBlock(FreeBlockStart, "RF", FreeBlockSize)
+            .Build();
+        var pointer = Address3DS.FromUInt32(FreeBlockStart);
+
+        var context = ExpHeapParser.FindContainingBlock(
+            capture,
+            pointer,
+            Address3DS.FromUInt32(InUseBlockStart));
+
+        Assert.Equal(HeapPointerContextStatus.NotFound, context.Status);
+        Assert.False(context.IsFound);
+        Assert.Equal(
+            ExpHeapDiagnosticCodes.PointerInHeader,
+            Assert.Single(context.Diagnostics).Code);
     }
 
     [Fact]
@@ -294,6 +368,13 @@ public sealed class ExpHeapParserTests
                 "RF",
                 FreeBlockSize,
                 previousAddress: InUseBlockStart)
+            .Build();
+    }
+
+    private static byte[] CreateSingleBlockCapture()
+    {
+        return new SyntheticExpHeapBuilder(InUseBlockStart)
+            .AddBlock(InUseBlockStart, "DU", InUseBlockSize)
             .Build();
     }
 }

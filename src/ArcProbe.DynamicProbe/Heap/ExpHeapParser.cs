@@ -185,8 +185,25 @@ public static class ExpHeapParser
             }
 
             var blockLength = checked((uint)HeaderLength + payloadSize);
-            if (relativePointer >= (uint)blockOffset &&
-                relativePointer - (uint)blockOffset < blockLength)
+            var payloadOffset = checked((uint)blockOffset + HeaderLength);
+            if (relativePointer >= (uint)blockOffset && relativePointer < payloadOffset)
+            {
+                var payloadStart = blockStart.AddSignedOffset(HeaderLength);
+                var payloadEnd = payloadStart.AddSignedOffset(payloadSize);
+                return HeapPointerContext.NotFound(
+                    pointer,
+                    CreateDiagnostic(
+                        ExpHeapDiagnosticCodes.PointerInHeader,
+                        DiagnosticSeverity.Warning,
+                        FormatAddress(pointer),
+                        $"a pointer from {FormatAddress(payloadStart)} through " +
+                        $"{FormatAddress(payloadEnd.AddSignedOffset(-1))}",
+                        FormatAddress(pointer),
+                        "Point to the allocation payload rather than its ExpHeap block header."));
+            }
+
+            if (relativePointer >= payloadOffset &&
+                relativePointer - payloadOffset < payloadSize)
             {
                 var allocationState = signature == "DU"
                     ? ExpHeapAllocationState.InUse
@@ -201,7 +218,7 @@ public static class ExpHeapParser
                     isRearAllocation,
                     previousAddress,
                     nextAddress);
-                var offsetInStruct = relativePointer - (uint)blockOffset;
+                var offsetInStruct = relativePointer - payloadOffset;
                 return HeapPointerContext.Found(block, pointer, offsetInStruct);
             }
 

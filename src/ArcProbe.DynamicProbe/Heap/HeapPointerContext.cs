@@ -18,6 +18,7 @@ public static class ExpHeapDiagnosticCodes
     public const string InvalidBlockAlignment = "EXP_HEAP_INVALID_BLOCK_ALIGNMENT";
     public const string CaptureAddressOverflow = "EXP_HEAP_CAPTURE_ADDRESS_OVERFLOW";
     public const string PointerNotFound = "EXP_HEAP_POINTER_NOT_FOUND";
+    public const string PointerInHeader = "EXP_HEAP_POINTER_IN_HEADER";
     public const string TruncatedHeader = "EXP_HEAP_TRUNCATED_HEADER";
     public const string UnknownSignature = "EXP_HEAP_UNKNOWN_SIGNATURE";
     public const string BlockSizeTooSmall = "EXP_HEAP_BLOCK_SIZE_TOO_SMALL";
@@ -67,7 +68,7 @@ public sealed record HeapPointerContext
     /// <summary>Gets the payload size recorded by the ExpHeap block header.</summary>
     public uint BlockSize { get; }
 
-    /// <summary>Gets the byte offset from the block header to the captured pointer.</summary>
+    /// <summary>Gets the byte offset from the block payload to the captured pointer.</summary>
     public uint OffsetInStruct { get; }
 
     public string Signature { get; }
