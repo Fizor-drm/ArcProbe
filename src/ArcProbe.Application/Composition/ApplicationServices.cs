@@ -26,7 +26,8 @@ public sealed class ApplicationServices
         IUiTraceAssetSource? uiTraceAssetSource = null,
         IUiTraceAnmcExtractor? uiTraceAnmcExtractor = null,
         IUiTraceImgcValidator? uiTraceImgcValidator = null,
-        IUiTraceXqAnalyzer? uiTraceXqAnalyzer = null)
+        IUiTraceXqAnalyzer? uiTraceXqAnalyzer = null,
+        IUiTraceXrefQuery? uiTraceXrefQuery = null)
     {
         ArgumentNullException.ThrowIfNull(workspaceLoader);
         ArgumentNullException.ThrowIfNull(baseVfs);
@@ -53,7 +54,7 @@ public sealed class ApplicationServices
             uiTraceXqAnalyzer ?? new TemporaryFileXqScriptAnalyzer(
                 executablePath: null,
                 TimeSpan.FromSeconds(30)),
-            xrefQuery);
+            uiTraceXrefQuery ?? new UiTraceXrefQueryService(xrefQuery));
     }
 
     public IWorkspaceLoader WorkspaceLoader { get; }
