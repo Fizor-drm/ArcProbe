@@ -469,8 +469,8 @@ public sealed class SchemaRegistry
                     }
 
                     if (fields.Length >= 2 &&
-                        !LooksLikeAddress(fields[0]) &&
-                        LooksLikeAddress(fields[1]))
+                        !IsHexadecimalAddress(fields[0]) &&
+                        IsHexadecimalAddress(fields[1]))
                     {
                         addressIndex = 1;
                         nameIndex = 0;
@@ -494,6 +494,15 @@ public sealed class SchemaRegistry
                         path,
                         lineNumber,
                         "symbol addresses and names must be non-empty"));
+                    continue;
+                }
+
+                if (!IsHexadecimalAddress(address))
+                {
+                    diagnostics.Add(MalformedAtLine(
+                        path,
+                        lineNumber,
+                        "symbol address must be numeric hexadecimal"));
                     continue;
                 }
 
@@ -546,7 +555,7 @@ public sealed class SchemaRegistry
         return foundHeader ? (address, name) : null;
     }
 
-    private static bool LooksLikeAddress(string text)
+    private static bool IsHexadecimalAddress(string text)
     {
         var value = text.Trim();
         if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
@@ -554,8 +563,14 @@ public sealed class SchemaRegistry
             value = value[2..];
         }
 
-        return value.Length > 0 &&
-               value.All(character => Uri.IsHexDigit(character));
+        return value.Length > 0 && value.All(IsAsciiHexDigit);
+    }
+
+    private static bool IsAsciiHexDigit(char character)
+    {
+        return character is >= '0' and <= '9' or
+            >= 'a' and <= 'f' or
+            >= 'A' and <= 'F';
     }
 
     private static string[]? ParseCsvLine(string line)

@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using ArcProbe.Domain.Identifiers;
 
 namespace ArcProbe.Domain.Ui;
@@ -19,8 +20,10 @@ public sealed record TextureReference
 
     public string Name { get; }
 
+    [JsonIgnore]
     public string TextureName => Name;
 
+    [JsonIgnore]
     public string Crc32Hex => $"0x{Crc32.Value:X8}";
 }
 
@@ -59,16 +62,22 @@ public readonly record struct UvRectangle
 
     public float MaxV { get; }
 
+    [JsonIgnore]
     public float Left => MinU;
 
+    [JsonIgnore]
     public float Top => MinV;
 
+    [JsonIgnore]
     public float Right => MaxU;
 
+    [JsonIgnore]
     public float Bottom => MaxV;
 
+    [JsonIgnore]
     public float Width => MaxU - MinU;
 
+    [JsonIgnore]
     public float Height => MaxV - MinV;
 }
 

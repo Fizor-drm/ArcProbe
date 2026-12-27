@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using ArcProbe.Domain.Identifiers;
 
 namespace ArcProbe.Domain.Ui;
@@ -55,15 +56,21 @@ public sealed record UiLayoutReference
 
     public int SlotIndex { get; }
 
+    [JsonIgnore]
     public string LayoutPath => LayoutUri;
 
+    [JsonIgnore]
     public Crc32Id TextureCrc32 => Texture.Crc32;
 
+    [JsonIgnore]
     public string TextureName => Texture.Name;
 
+    [JsonIgnore]
     public UvRectangle Uv => UvRectangle;
 
+    [JsonIgnore]
     public CellCoordinate Cell => CellCoordinate;
 
+    [JsonIgnore]
     public int Slot => SlotIndex;
 }

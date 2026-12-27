@@ -116,6 +116,46 @@ public sealed class SchemaRegistryTests : IDisposable
         Assert.Equal("DrawMenuIcon", registry.MethodMappings["sub15470"]);
     }
 
+    [Fact]
+    public async Task LoadAsyncLoadsIdDictionaryAndResolvesId()
+    {
+        await WriteRequiredFilesAsync();
+        await File.WriteAllTextAsync(Path.Combine(_schemaDirectory, "crc32.json"), "{}");
+        await File.WriteAllTextAsync(
+            Path.Combine(_schemaDirectory, "items.json"),
+            """{ "1": "Potion", "2": { "name": "Herb", "unknown": true } }""");
+
+        var registry = await SchemaRegistry.LoadAsync(_schemaDirectory, CancellationToken.None);
+
+        Assert.True(registry.TryResolveId("items", "1", out var potion));
+        Assert.Equal("Potion", potion);
+        Assert.True(registry.TryResolveId("items", "2", out var herb));
+        Assert.Equal("Herb", herb);
+        Assert.False(registry.TryResolveId("items", "3", out var missing));
+        Assert.Null(missing);
+        Assert.Empty(registry.Diagnostics);
+    }
+
+    [Theory]
+    [InlineData("Address,Name\n0x08001000,ValidSymbol\nnot-an-address,InvalidSymbol\n")]
+    [InlineData("Name,Address\nValidSymbol,0x08001000\nInvalidSymbol,not-an-address\n")]
+    public async Task LoadAsyncRejectsNonHexadecimalSymbolAddressesInAnyColumnOrder(string symbolsCsv)
+    {
+        await WriteRequiredFilesAsync();
+        await File.WriteAllTextAsync(Path.Combine(_schemaDirectory, "crc32.json"), "{}");
+        await File.WriteAllTextAsync(Path.Combine(_schemaDirectory, "symbols.csv"), symbolsCsv);
+
+        var registry = await SchemaRegistry.LoadAsync(_schemaDirectory, CancellationToken.None);
+
+        Assert.Contains(
+            registry.Diagnostics,
+            diagnostic => diagnostic.Code == SchemaRegistry.MalformedRequiredDataCode &&
+                          diagnostic.Severity == DiagnosticSeverity.Error &&
+                          diagnostic.Location == $"{Path.Combine(_schemaDirectory, "symbols.csv")}#line=3");
+        Assert.Equal("ValidSymbol", Assert.Single(registry.Symbols).Value);
+        Assert.Equal("0x08001000", Assert.Single(registry.Symbols).Key);
+    }
+
     private Task WriteRequiredFilesAsync()
     {
         return Task.WhenAll(

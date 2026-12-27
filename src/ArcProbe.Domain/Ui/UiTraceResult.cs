@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Xref;
 
@@ -33,6 +34,7 @@ public sealed record UiTraceResult
             .ThenBy(layout => layout.UvRectangle.MinV)
             .ThenBy(layout => layout.UvRectangle.MaxU)
             .ThenBy(layout => layout.UvRectangle.MaxV)
+            .ThenBy(layout => layout.TextureCrc32.Value)
             .ToArray());
         ScriptCalls = Array.AsReadOnly(scriptCalls
             .OrderBy(call => call.ScriptUri, StringComparer.Ordinal)
@@ -40,11 +42,19 @@ public sealed record UiTraceResult
             .ThenBy(call => call.Callee, StringComparer.Ordinal)
             .ThenBy(call => call.SourceLine ?? int.MaxValue)
             .ToArray());
-        Diagnostics = Array.AsReadOnly(diagnostics.ToArray());
+        Diagnostics = Array.AsReadOnly(diagnostics
+            .OrderBy(diagnostic => diagnostic.Code, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.Severity)
+            .ThenBy(diagnostic => diagnostic.Location, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.Expected, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.Actual, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.RemediationHint, StringComparer.Ordinal)
+            .ToArray());
     }
 
     public string RequestedTextureName { get; }
 
+    [JsonIgnore]
     public string TextureName => RequestedTextureName;
 
     public CellCoordinate? RequestedCell { get; }
