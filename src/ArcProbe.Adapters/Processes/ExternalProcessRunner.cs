@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 namespace ArcProbe.Adapters.Processes;
 
@@ -18,22 +19,20 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         cancellationToken.ThrowIfCancellationRequested();
 
         var startInfo = CreateStartInfo(specification);
-        using var containment = CreateContainment(startInfo);
-        using var process = new Process { StartInfo = startInfo };
         using var timeoutSource = new CancellationTokenSource();
         using var linkedSource = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             timeoutSource.Token);
         using var drainSource = new CancellationTokenSource();
 
+        IContainedProcess? process = null;
         Task<CapturedOutput>? standardOutputTask = null;
         Task<CapturedOutput>? standardErrorTask = null;
         CapturedOutput? standardOutputCapture = null;
         CapturedOutput? standardErrorCapture = null;
+        int? exitCode = null;
         Exception? operationFailure = null;
         Exception? cleanupFailure = null;
-        var processStarted = false;
-        var containmentAttached = false;
         var waitInterrupted = false;
         var stopwatch = Stopwatch.StartNew();
 
@@ -41,23 +40,15 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         {
             try
             {
-                if (!process.Start())
-                {
-                    throw new InvalidOperationException(
-                        $"Could not start process '{specification.ExecutablePath}'.");
-                }
-
-                processStarted = true;
-                containment.Attach(process);
-                containmentAttached = true;
+                process = StartContainedProcess(startInfo);
                 timeoutSource.CancelAfter(specification.Timeout);
 
                 standardOutputTask = CaptureAsync(
-                    process.StandardOutput.BaseStream,
+                    process.StandardOutput,
                     specification.MaxCapturedBytes,
                     drainSource.Token);
                 standardErrorTask = CaptureAsync(
-                    process.StandardError.BaseStream,
+                    process.StandardError,
                     specification.MaxCapturedBytes,
                     drainSource.Token);
 
@@ -79,12 +70,9 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         }
         finally
         {
-            if (processStarted)
+            if (process is not null)
             {
-                cleanupFailure = containmentAttached
-                    ? containment.Terminate()
-                    : TerminateUncontainedProcess(process);
-
+                cleanupFailure = process.Terminate();
                 if (cleanupFailure is null)
                 {
                     await WaitForProcessExitAsync(process);
@@ -107,6 +95,30 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
                 catch (Exception exception)
                 {
                     operationFailure ??= exception;
+                }
+            }
+
+            if (process is not null && cleanupFailure is null)
+            {
+                try
+                {
+                    exitCode = process.ExitCode;
+                }
+                catch (Exception exception)
+                {
+                    operationFailure ??= exception;
+                }
+            }
+
+            if (process is not null)
+            {
+                try
+                {
+                    process.Dispose();
+                }
+                catch (Exception exception)
+                {
+                    cleanupFailure ??= exception;
                 }
             }
 
@@ -148,7 +160,7 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             timeoutSource.IsCancellationRequested &&
             !cancellationToken.IsCancellationRequested;
         return new ProcessResult(
-            process.ExitCode,
+            exitCode ?? throw new InvalidOperationException("The process exit code was not captured."),
             Encoding.UTF8.GetString(
                 (standardOutputCapture ?? throw new InvalidOperationException("Standard output was not captured."))
                     .Bytes),
@@ -189,11 +201,11 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         return startInfo;
     }
 
-    private static IProcessContainment CreateContainment(ProcessStartInfo startInfo)
+    private static IContainedProcess StartContainedProcess(ProcessStartInfo startInfo)
     {
         return OperatingSystem.IsWindows()
-            ? WindowsJobContainment.Create()
-            : new UnixProcessGroupContainment(startInfo);
+            ? WindowsContainedProcess.Start(startInfo)
+            : UnixProcessGroupContainedProcess.Start(startInfo);
     }
 
     private static async Task<CapturedOutput> CaptureAsync(
@@ -238,28 +250,11 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         return new CapturedOutput(captured.ToArray(), truncated);
     }
 
-    private static Exception? TerminateUncontainedProcess(Process process)
+    private static async Task WaitForProcessExitAsync(IContainedProcess process)
     {
         try
         {
-            if (!process.HasExited)
-            {
-                process.Kill(entireProcessTree: true);
-            }
-
-            return null;
-        }
-        catch (Exception exception)
-        {
-            return exception;
-        }
-    }
-
-    private static async Task WaitForProcessExitAsync(Process process)
-    {
-        try
-        {
-            await process.WaitForExitAsync();
+            await process.WaitForExitAsync(CancellationToken.None);
         }
         catch (InvalidOperationException)
         {
@@ -268,91 +263,39 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
 
     private sealed record CapturedOutput(byte[] Bytes, bool Truncated);
 
-    private interface IProcessContainment : IDisposable
+    private interface IContainedProcess : IDisposable
     {
-        void Attach(Process process);
+        Stream StandardOutput { get; }
+
+        Stream StandardError { get; }
+
+        int ExitCode { get; }
+
+        Task WaitForExitAsync(CancellationToken cancellationToken);
 
         Exception? Terminate();
     }
 
-    private sealed class WindowsJobContainment : IProcessContainment
-    {
-        private const uint KillOnJobClose = 0x00002000;
-        private IntPtr _jobHandle;
-
-        private WindowsJobContainment(IntPtr jobHandle)
-        {
-            _jobHandle = jobHandle;
-        }
-
-        public static WindowsJobContainment Create()
-        {
-            var jobHandle = NativeMethods.CreateJobObject(IntPtr.Zero, null);
-            if (jobHandle == IntPtr.Zero)
-            {
-                throw new Win32Exception(
-                    Marshal.GetLastPInvokeError(),
-                    "Could not create the process job object.");
-            }
-
-            var information = new JobObjectExtendedLimitInformation();
-            information.BasicLimitInformation.LimitFlags = KillOnJobClose;
-            if (!NativeMethods.SetInformationJobObject(
-                    jobHandle,
-                    JobObjectExtendedLimitInformation.InfoClass,
-                    ref information,
-                    (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>()))
-            {
-                var error = Marshal.GetLastPInvokeError();
-                NativeMethods.CloseHandle(jobHandle);
-                throw new Win32Exception(error, "Could not configure the process job object.");
-            }
-
-            return new WindowsJobContainment(jobHandle);
-        }
-
-        public void Attach(Process process)
-        {
-            if (!NativeMethods.AssignProcessToJobObject(_jobHandle, process.Handle))
-            {
-                throw new Win32Exception(
-                    Marshal.GetLastPInvokeError(),
-                    "Could not assign the process to its job object.");
-            }
-        }
-
-        public Exception? Terminate()
-        {
-            if (_jobHandle == IntPtr.Zero)
-            {
-                return null;
-            }
-
-            var jobHandle = _jobHandle;
-            _jobHandle = IntPtr.Zero;
-            if (NativeMethods.CloseHandle(jobHandle))
-            {
-                return null;
-            }
-
-            return new Win32Exception(
-                Marshal.GetLastPInvokeError(),
-                "Could not close the process job object.");
-        }
-
-        public void Dispose()
-        {
-            _ = Terminate();
-        }
-    }
-
-    private sealed class UnixProcessGroupContainment : IProcessContainment
+    private sealed class UnixProcessGroupContainedProcess : IContainedProcess
     {
         private const int SigKill = 9;
         private const int NoSuchProcess = 3;
+        private readonly Process _process;
         private int _processGroupId;
 
-        public UnixProcessGroupContainment(ProcessStartInfo startInfo)
+        private UnixProcessGroupContainedProcess(Process process, int processGroupId)
+        {
+            _process = process;
+            _processGroupId = processGroupId;
+        }
+
+        public Stream StandardOutput => _process.StandardOutput.BaseStream;
+
+        public Stream StandardError => _process.StandardError.BaseStream;
+
+        public int ExitCode => _process.ExitCode;
+
+        public static UnixProcessGroupContainedProcess Start(ProcessStartInfo startInfo)
         {
             var setsidPath = new[] { "/usr/bin/setsid", "/bin/setsid" }
                 .FirstOrDefault(File.Exists)
@@ -362,11 +305,28 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
             var originalExecutable = startInfo.FileName;
             startInfo.FileName = setsidPath;
             startInfo.ArgumentList.Insert(0, originalExecutable);
+
+            var process = new Process { StartInfo = startInfo };
+            try
+            {
+                if (!process.Start())
+                {
+                    throw new InvalidOperationException(
+                        $"Could not start process '{originalExecutable}'.");
+                }
+
+                return new UnixProcessGroupContainedProcess(process, process.Id);
+            }
+            catch
+            {
+                process.Dispose();
+                throw;
+            }
         }
 
-        public void Attach(Process process)
+        public Task WaitForExitAsync(CancellationToken cancellationToken)
         {
-            _processGroupId = process.Id;
+            return _process.WaitForExitAsync(cancellationToken);
         }
 
         public Exception? Terminate()
@@ -392,12 +352,501 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
         public void Dispose()
         {
             _ = Terminate();
+            _process.Dispose();
+        }
+    }
+
+    private sealed class WindowsContainedProcess : IContainedProcess
+    {
+        private const uint CreateSuspended = 0x00000004;
+        private const uint CreateUnicodeEnvironment = 0x00000400;
+        private const uint CreateNoWindow = 0x08000000;
+        private const uint HandleFlagInherit = 0x00000001;
+        private const uint GenericRead = 0x80000000;
+        private const uint FileShareRead = 0x00000001;
+        private const uint FileShareWrite = 0x00000002;
+        private const uint OpenExisting = 3;
+        private const uint StartfUseShowWindow = 0x00000001;
+        private const uint StartfUseStdHandles = 0x00000100;
+        private const uint WaitObject0 = 0;
+        private const uint WaitTimeout = 0x00000102;
+        private const uint WaitFailed = 0xFFFFFFFF;
+        private const uint KillOnJobClose = 0x00002000;
+        private const int PollIntervalMilliseconds = 50;
+        private readonly Stream _standardOutput;
+        private readonly Stream _standardError;
+        private IntPtr _processHandle;
+        private IntPtr _jobHandle;
+
+        private WindowsContainedProcess(
+            IntPtr jobHandle,
+            IntPtr processHandle,
+            Stream standardOutput,
+            Stream standardError)
+        {
+            _jobHandle = jobHandle;
+            _processHandle = processHandle;
+            _standardOutput = standardOutput;
+            _standardError = standardError;
+        }
+
+        public Stream StandardOutput => _standardOutput;
+
+        public Stream StandardError => _standardError;
+
+        public int ExitCode
+        {
+            get
+            {
+                if (!NativeMethods.GetExitCodeProcess(_processHandle, out var exitCode))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastPInvokeError(),
+                        "Could not read the process exit code.");
+                }
+
+                return unchecked((int)exitCode);
+            }
+        }
+
+        public static WindowsContainedProcess Start(ProcessStartInfo startInfo)
+        {
+            var jobHandle = IntPtr.Zero;
+            var standardOutputRead = IntPtr.Zero;
+            var standardOutputWrite = IntPtr.Zero;
+            var standardErrorRead = IntPtr.Zero;
+            var standardErrorWrite = IntPtr.Zero;
+            var nullDevice = IntPtr.Zero;
+            var environmentHandle = default(GCHandle);
+            var processInformation = default(ProcessInformation);
+            FileStream? standardOutputStream = null;
+            FileStream? standardErrorStream = null;
+            try
+            {
+                jobHandle = CreateJobObject();
+                var securityAttributes = new SecurityAttributes
+                {
+                    Length = (uint)Marshal.SizeOf<SecurityAttributes>(),
+                    InheritHandle = 1,
+                };
+
+                if (!NativeMethods.CreatePipe(
+                        out standardOutputRead,
+                        out standardOutputWrite,
+                        ref securityAttributes,
+                        0))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastPInvokeError(),
+                        "Could not create the standard output pipe.");
+                }
+
+                SetReadHandleNonInheritable(standardOutputRead);
+
+                if (!NativeMethods.CreatePipe(
+                        out standardErrorRead,
+                        out standardErrorWrite,
+                        ref securityAttributes,
+                        0))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastPInvokeError(),
+                        "Could not create the standard error pipe.");
+                }
+
+                SetReadHandleNonInheritable(standardErrorRead);
+                nullDevice = NativeMethods.CreateFile(
+                    "NUL",
+                    GenericRead,
+                    FileShareRead | FileShareWrite,
+                    ref securityAttributes,
+                    OpenExisting,
+                    0,
+                    IntPtr.Zero);
+                if (nullDevice == new IntPtr(-1))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastPInvokeError(),
+                        "Could not open the NUL input device.");
+                }
+
+                var environmentBlock = BuildEnvironmentBlock(startInfo.Environment);
+                environmentHandle = GCHandle.Alloc(environmentBlock, GCHandleType.Pinned);
+                var environmentPointer = environmentHandle.AddrOfPinnedObject();
+                var startupInfo = new StartupInfo
+                {
+                    Size = (uint)Marshal.SizeOf<StartupInfo>(),
+                    Flags = StartfUseStdHandles | StartfUseShowWindow,
+                    StandardInput = nullDevice,
+                    StandardOutput = standardOutputWrite,
+                    StandardError = standardErrorWrite,
+                };
+                var currentDirectory = string.IsNullOrEmpty(startInfo.WorkingDirectory)
+                    ? null
+                    : Path.GetFullPath(startInfo.WorkingDirectory);
+                var applicationName = ResolveApplicationName(
+                    startInfo.FileName,
+                    currentDirectory);
+                var commandLine = BuildCommandLine(
+                    applicationName ?? startInfo.FileName,
+                    startInfo.ArgumentList);
+
+                if (!NativeMethods.CreateProcess(
+                        applicationName,
+                        commandLine,
+                        IntPtr.Zero,
+                        IntPtr.Zero,
+                        true,
+                        CreateSuspended | CreateUnicodeEnvironment | CreateNoWindow,
+                        environmentPointer,
+                        currentDirectory,
+                        ref startupInfo,
+                        out processInformation))
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastPInvokeError(),
+                        $"Could not start process '{startInfo.FileName}'.");
+                }
+
+                CloseAndClear(ref standardOutputWrite);
+                CloseAndClear(ref standardErrorWrite);
+                CloseAndClear(ref nullDevice);
+
+                if (!NativeMethods.AssignProcessToJobObject(jobHandle, processInformation.ProcessHandle))
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    var terminationError = TerminateSuspendedProcess(processInformation.ProcessHandle);
+                    if (terminationError is not null)
+                    {
+                        throw new AggregateException(
+                            new Win32Exception(error, "Could not assign the process to its job object."),
+                            terminationError);
+                    }
+
+                    throw new Win32Exception(error, "Could not assign the process to its job object.");
+                }
+
+                if (NativeMethods.ResumeThread(processInformation.ThreadHandle) == uint.MaxValue)
+                {
+                    throw new Win32Exception(
+                        Marshal.GetLastPInvokeError(),
+                        "Could not resume the contained process.");
+                }
+
+                CloseAndClear(ref processInformation.ThreadHandle);
+                standardOutputStream = CreateReadStream(ref standardOutputRead);
+                standardErrorStream = CreateReadStream(ref standardErrorRead);
+                var containedProcess = new WindowsContainedProcess(
+                    jobHandle,
+                    processInformation.ProcessHandle,
+                    standardOutputStream,
+                    standardErrorStream);
+                standardOutputStream = null;
+                standardErrorStream = null;
+                jobHandle = IntPtr.Zero;
+                processInformation.ProcessHandle = IntPtr.Zero;
+                return containedProcess;
+            }
+            finally
+            {
+                if (environmentHandle.IsAllocated)
+                {
+                    environmentHandle.Free();
+                }
+
+                CloseAndClear(ref standardOutputWrite);
+                CloseAndClear(ref standardErrorWrite);
+                CloseAndClear(ref nullDevice);
+                CloseAndClear(ref standardOutputRead);
+                CloseAndClear(ref standardErrorRead);
+                CloseAndClear(ref processInformation.ThreadHandle);
+                CloseAndClear(ref processInformation.ProcessHandle);
+                CloseAndClear(ref jobHandle);
+                standardOutputStream?.Dispose();
+                standardErrorStream?.Dispose();
+            }
+        }
+
+        public Task WaitForExitAsync(CancellationToken cancellationToken)
+        {
+            return Task.Run(
+                () =>
+                {
+                    while (true)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var waitResult = NativeMethods.WaitForSingleObject(
+                            _processHandle,
+                            PollIntervalMilliseconds);
+                        if (waitResult == WaitObject0)
+                        {
+                            return;
+                        }
+
+                        if (waitResult != WaitTimeout)
+                        {
+                            throw new Win32Exception(
+                                Marshal.GetLastPInvokeError(),
+                                "Could not wait for the process to exit.");
+                        }
+                    }
+                },
+                CancellationToken.None);
+        }
+
+        public Exception? Terminate()
+        {
+            if (_jobHandle == IntPtr.Zero)
+            {
+                return null;
+            }
+
+            var jobHandle = _jobHandle;
+            _jobHandle = IntPtr.Zero;
+            if (NativeMethods.CloseHandle(jobHandle))
+            {
+                return null;
+            }
+
+            return new Win32Exception(
+                Marshal.GetLastPInvokeError(),
+                "Could not close the process job object.");
+        }
+
+        public void Dispose()
+        {
+            Exception? disposeFailure = null;
+            try
+            {
+                _standardOutput.Dispose();
+            }
+            catch (Exception exception)
+            {
+                disposeFailure = exception;
+            }
+
+            try
+            {
+                _standardError.Dispose();
+            }
+            catch (Exception exception)
+            {
+                disposeFailure ??= exception;
+            }
+
+            CloseAndClear(ref _processHandle);
+            CloseAndClear(ref _jobHandle);
+            if (disposeFailure is not null)
+            {
+                ExceptionDispatchInfo.Capture(disposeFailure).Throw();
+            }
+        }
+
+        private static IntPtr CreateJobObject()
+        {
+            var jobHandle = NativeMethods.CreateJobObject(IntPtr.Zero, null);
+            if (jobHandle == IntPtr.Zero)
+            {
+                throw new Win32Exception(
+                    Marshal.GetLastPInvokeError(),
+                    "Could not create the process job object.");
+            }
+
+            var information = new JobObjectExtendedLimitInformation();
+            information.BasicLimitInformation.LimitFlags = KillOnJobClose;
+            if (!NativeMethods.SetInformationJobObject(
+                    jobHandle,
+                    JobObjectExtendedLimitInformation.InfoClass,
+                    ref information,
+                    (uint)Marshal.SizeOf<JobObjectExtendedLimitInformation>()))
+            {
+                var error = Marshal.GetLastPInvokeError();
+                NativeMethods.CloseHandle(jobHandle);
+                throw new Win32Exception(error, "Could not configure the process job object.");
+            }
+
+            return jobHandle;
+        }
+
+        private static void SetReadHandleNonInheritable(IntPtr handle)
+        {
+            if (!NativeMethods.SetHandleInformation(handle, HandleFlagInherit, 0))
+            {
+                throw new Win32Exception(
+                    Marshal.GetLastPInvokeError(),
+                    "Could not make a process output handle non-inheritable.");
+            }
+        }
+
+        private static char[] BuildEnvironmentBlock(IDictionary<string, string?> environment)
+        {
+            var entries = new List<string>();
+            foreach (var entry in environment)
+            {
+                if (entry.Value is not null)
+                {
+                    entries.Add($"{entry.Key}={entry.Value}");
+                }
+            }
+
+            entries.Sort(StringComparer.OrdinalIgnoreCase);
+            var builder = new StringBuilder();
+            foreach (var entry in entries)
+            {
+                builder.Append(entry);
+                builder.Append('\0');
+            }
+
+            builder.Append('\0');
+            return builder.ToString().ToCharArray();
+        }
+
+        private static StringBuilder BuildCommandLine(
+            string executable,
+            IEnumerable<string> arguments)
+        {
+            var commandLine = new StringBuilder();
+            AppendQuotedArgument(commandLine, executable);
+            foreach (var argument in arguments)
+            {
+                commandLine.Append(' ');
+                AppendQuotedArgument(commandLine, argument);
+            }
+
+            return commandLine;
+        }
+
+        private static void AppendQuotedArgument(StringBuilder builder, string argument)
+        {
+            if (argument.Length == 0)
+            {
+                builder.Append("\"\"");
+                return;
+            }
+
+            if (!argument.Any(character => char.IsWhiteSpace(character) || character == '"'))
+            {
+                builder.Append(argument);
+                return;
+            }
+
+            builder.Append('"');
+            var backslashCount = 0;
+            foreach (var character in argument)
+            {
+                if (character == '\\')
+                {
+                    backslashCount++;
+                }
+                else if (character == '"')
+                {
+                    builder.Append('\\', backslashCount * 2 + 1);
+                    builder.Append('"');
+                    backslashCount = 0;
+                }
+                else
+                {
+                    builder.Append('\\', backslashCount);
+                    builder.Append(character);
+                    backslashCount = 0;
+                }
+            }
+
+            builder.Append('\\', backslashCount * 2);
+            builder.Append('"');
+        }
+
+        private static string? ResolveApplicationName(string fileName, string? workingDirectory)
+        {
+            if (Path.IsPathFullyQualified(fileName))
+            {
+                return fileName;
+            }
+
+            if (fileName.Contains(Path.DirectorySeparatorChar) ||
+                fileName.Contains(Path.AltDirectorySeparatorChar))
+            {
+                var baseDirectory = string.IsNullOrEmpty(workingDirectory)
+                    ? Environment.CurrentDirectory
+                    : workingDirectory;
+                return Path.GetFullPath(fileName, baseDirectory);
+            }
+
+            var searchDirectories = (Environment.GetEnvironmentVariable("PATH") ?? string.Empty)
+                .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries)
+                .Select(directory => directory.Trim().Trim('"'))
+                .Where(directory => directory.Length > 0);
+            var extensions = Path.HasExtension(fileName)
+                ? new[] { string.Empty }
+                : new[] { string.Empty }
+                    .Concat((Environment.GetEnvironmentVariable("PATHEXT") ?? ".exe")
+                        .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+                    .ToArray();
+            foreach (var directory in searchDirectories)
+            {
+                foreach (var extension in extensions)
+                {
+                    var candidate = Path.Combine(directory, fileName + extension);
+                    if (File.Exists(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static FileStream CreateReadStream(ref IntPtr handle)
+        {
+            var safeHandle = new SafeFileHandle(handle, ownsHandle: true);
+            handle = IntPtr.Zero;
+            return new FileStream(safeHandle, FileAccess.Read, bufferSize: 4096, isAsync: false);
+        }
+
+        private static Exception? TerminateSuspendedProcess(IntPtr processHandle)
+        {
+            if (!NativeMethods.TerminateProcess(processHandle, 1))
+            {
+                return new Win32Exception(
+                    Marshal.GetLastPInvokeError(),
+                    "Could not terminate the suspended process after containment setup failed.");
+            }
+
+            var waitResult = NativeMethods.WaitForSingleObject(processHandle, 5000);
+            if (waitResult == WaitObject0)
+            {
+                return null;
+            }
+
+            return waitResult == WaitTimeout
+                ? new TimeoutException(
+                    "The suspended process did not exit after containment setup failed.")
+                : new Win32Exception(
+                    waitResult == WaitFailed ? Marshal.GetLastPInvokeError() : 0,
+                    "Could not wait for the suspended process after containment setup failed.");
+        }
+
+        private static void CloseAndClear(ref IntPtr handle)
+        {
+            if (handle == IntPtr.Zero)
+            {
+                return;
+            }
+
+            _ = NativeMethods.CloseHandle(handle);
+            handle = IntPtr.Zero;
         }
     }
 
     private static class NativeMethods
     {
-        [DllImport("kernel32.dll", EntryPoint = "CreateJobObjectW", ExactSpelling = true, SetLastError = true)]
+        [DllImport(
+            "kernel32.dll",
+            EntryPoint = "CreateJobObjectW",
+            CharSet = CharSet.Unicode,
+            ExactSpelling = true,
+            SetLastError = true)]
         internal static extern IntPtr CreateJobObject(IntPtr jobAttributes, string? name);
 
         [DllImport("kernel32.dll", SetLastError = true)]
@@ -414,10 +863,110 @@ public sealed class ExternalProcessRunner : IExternalProcessRunner
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CreatePipe(
+            out IntPtr readPipe,
+            out IntPtr writePipe,
+            ref SecurityAttributes pipeAttributes,
+            uint size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool SetHandleInformation(IntPtr handle, uint mask, uint flags);
+
+        [DllImport(
+            "kernel32.dll",
+            EntryPoint = "CreateFileW",
+            CharSet = CharSet.Unicode,
+            ExactSpelling = true,
+            SetLastError = true)]
+        internal static extern IntPtr CreateFile(
+            string fileName,
+            uint desiredAccess,
+            uint shareMode,
+            ref SecurityAttributes securityAttributes,
+            uint creationDisposition,
+            uint flagsAndAttributes,
+            IntPtr templateFile);
+
+        [DllImport(
+            "kernel32.dll",
+            EntryPoint = "CreateProcessW",
+            CharSet = CharSet.Unicode,
+            ExactSpelling = true,
+            SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool CreateProcess(
+            string? applicationName,
+            StringBuilder commandLine,
+            IntPtr processAttributes,
+            IntPtr threadAttributes,
+            [MarshalAs(UnmanagedType.Bool)] bool inheritHandles,
+            uint creationFlags,
+            IntPtr environment,
+            string? currentDirectory,
+            ref StartupInfo startupInfo,
+            out ProcessInformation processInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern uint ResumeThread(IntPtr threadHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool TerminateProcess(IntPtr processHandle, uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetExitCodeProcess(IntPtr processHandle, out uint exitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool CloseHandle(IntPtr handle);
 
         [DllImport("libc", EntryPoint = "kill", SetLastError = true)]
         internal static extern int Kill(int processId, int signal);
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SecurityAttributes
+    {
+        internal uint Length;
+        internal IntPtr SecurityDescriptor;
+        internal int InheritHandle;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct StartupInfo
+    {
+        internal uint Size;
+        internal IntPtr Reserved;
+        internal IntPtr Desktop;
+        internal IntPtr Title;
+        internal uint X;
+        internal uint Y;
+        internal uint XSize;
+        internal uint YSize;
+        internal uint XCountChars;
+        internal uint YCountChars;
+        internal uint FillAttribute;
+        internal uint Flags;
+        internal ushort ShowWindow;
+        internal ushort Reserved2Size;
+        internal IntPtr Reserved2;
+        internal IntPtr StandardInput;
+        internal IntPtr StandardOutput;
+        internal IntPtr StandardError;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ProcessInformation
+    {
+        internal IntPtr ProcessHandle;
+        internal IntPtr ThreadHandle;
+        internal uint ProcessId;
+        internal uint ThreadId;
     }
 
     [StructLayout(LayoutKind.Sequential)]

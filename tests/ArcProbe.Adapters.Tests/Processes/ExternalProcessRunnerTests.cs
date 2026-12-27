@@ -39,6 +39,36 @@ public sealed class ExternalProcessRunnerTests
     }
 
     [Fact]
+    public async Task RunAsync_CompletesShortLivedProcessWithoutContainmentRace()
+    {
+        var specification = OperatingSystem.IsWindows()
+            ? new ProcessSpec(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "cmd.exe"),
+                ["/d", "/c", "echo", "%ARCPROBE_TEST_VALUE%"],
+                environmentOverrides: new Dictionary<string, string>
+                {
+                    ["ARCPROBE_TEST_VALUE"] = "short-lived-output",
+                },
+                timeout: TimeSpan.FromSeconds(10),
+                maxCapturedBytes: 1024)
+            : new ProcessSpec(
+                "/usr/bin/printenv",
+                ["ARCPROBE_TEST_VALUE"],
+                environmentOverrides: new Dictionary<string, string>
+                {
+                    ["ARCPROBE_TEST_VALUE"] = "short-lived-output",
+                },
+                timeout: TimeSpan.FromSeconds(10),
+                maxCapturedBytes: 1024);
+
+        var result = await new ExternalProcessRunner().RunAsync(specification);
+
+        Assert.Equal(0, result.ExitCode);
+        Assert.False(result.TimedOut);
+        Assert.Equal("short-lived-output", result.StandardOutput.Trim());
+    }
+
+    [Fact]
     public async Task RunAsync_TerminatesProcessAfterTimeout()
     {
         var directory = CreateTemporaryDirectory();
