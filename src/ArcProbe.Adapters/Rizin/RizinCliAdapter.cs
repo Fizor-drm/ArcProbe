@@ -198,7 +198,7 @@ public sealed class RizinCliAdapter
                 ?? throw new FormatException("The disassembly response was null.");
             var instructions = items.Select(item =>
             {
-                if (item.Offset is null || item.Size is null || item.Bytes is null ||
+                if (item is null || item.Offset is null || item.Size is null || item.Bytes is null ||
                     item.Opcode is null || item.Disassembly is null)
                 {
                     throw new FormatException("A disassembly instruction is missing a required field.");
@@ -235,7 +235,7 @@ public sealed class RizinCliAdapter
                 ?? throw new FormatException("The value search response was null.");
             var hits = items.Select(item =>
             {
-                if (item.Address is null || item.Size is null || item.Flag is null)
+                if (item is null || item.Address is null || item.Size is null || item.Flag is null)
                 {
                     throw new FormatException("A value search hit is missing a required field.");
                 }
@@ -271,7 +271,7 @@ public sealed class RizinCliAdapter
             {
                 var xrefs = group.Select(item =>
                 {
-                    if (item.From is null || item.To is null || item.Type is null)
+                    if (item is null || item.From is null || item.To is null || item.Type is null)
                     {
                         throw new FormatException("An xref is missing a required field.");
                     }

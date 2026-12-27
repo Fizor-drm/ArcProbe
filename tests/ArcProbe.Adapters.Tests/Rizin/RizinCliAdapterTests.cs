@@ -136,6 +136,49 @@ public sealed class RizinCliAdapterTests
         Assert.Equal("[{\"offset\":", exception.RawOutput);
     }
 
+    [Fact]
+    public async Task DisassembleAsync_MapsNullInstructionElementToTypedAdapterError()
+    {
+        var runner = new FakeExternalProcessRunner([CreateResult("[null]")]);
+        var adapter = new RizinCliAdapter("rizin.exe", runner);
+
+        var exception = await Assert.ThrowsAsync<RizinAdapterException>(
+            () => adapter.DisassembleAsync(CreateMinimalMap(), Address3DS.FromUInt32(0x00100000), 1));
+
+        Assert.Equal(RizinAdapterFailureKind.MalformedJson, exception.FailureKind);
+        Assert.Equal("[null]", exception.RawOutput);
+    }
+
+    [Fact]
+    public async Task SearchImmediateValuesAsync_MapsNullSearchHitElementToTypedAdapterError()
+    {
+        var runner = new FakeExternalProcessRunner([CreateResult("[null]")]);
+        var adapter = new RizinCliAdapter("rizin.exe", runner);
+
+        var exception = await Assert.ThrowsAsync<RizinAdapterException>(
+            () => adapter.SearchImmediateValuesAsync(CreateMinimalMap(), value: 0x065A, byteWidth: 2));
+
+        Assert.Equal(RizinAdapterFailureKind.MalformedJson, exception.FailureKind);
+        Assert.Equal("[null]", exception.RawOutput);
+    }
+
+    [Fact]
+    public async Task SearchImmediateValuesAsync_MapsNullXrefElementToTypedAdapterError()
+    {
+        var runner = new FakeExternalProcessRunner(
+            [
+                CreateResult("[{\"address\":1048576,\"size\":4,\"flag\":\"hit.value.0\"}]"),
+                CreateResult("[null]"),
+            ]);
+        var adapter = new RizinCliAdapter("rizin.exe", runner);
+
+        var exception = await Assert.ThrowsAsync<RizinAdapterException>(
+            () => adapter.SearchImmediateValuesAsync(CreateMinimalMap(), value: 0x065A, byteWidth: 2));
+
+        Assert.Equal(RizinAdapterFailureKind.MalformedJson, exception.FailureKind);
+        Assert.Equal("[null]", exception.RawOutput);
+    }
+
     private const string DisassemblyJson =
         "[{\"offset\":1048576,\"size\":4,\"bytes\":\"00bfaabb\",\"opcode\":\"nop\",\"disasm\":\"nop\"," +
         "\"esil\":\"\",\"family\":\"cpu\",\"type\":\"nop\",\"fcn_addr\":0}," +
