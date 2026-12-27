@@ -7,6 +7,7 @@ public static class ProbeDiffConclusionCodes
     public const string InvalidHeapPointer = "INVALID_HEAP_POINTER";
     public const string StaticDynamicMismatch = "STATIC_DYNAMIC_MISMATCH";
     public const string InsufficientEvidence = "INSUFFICIENT_EVIDENCE";
+    public const string InsufficientEnvironment = "INSUFFICIENT_ENVIRONMENT";
 }
 
 public sealed record ProbeDiffConclusion

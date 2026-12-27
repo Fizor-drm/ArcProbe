@@ -1,6 +1,9 @@
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
+using ArcProbe.Domain.Diagnostics;
 using ArcProbe.DynamicProbe.Diff;
+using ArcProbe.DynamicProbe.Heap;
+using ArcProbe.Tests.Synthetic.Heap;
 
 namespace ArcProbe.Dynamic.Tests.Diff;
 
@@ -109,6 +112,37 @@ public sealed class ProbeDiffAnalyzerTests
     }
 
     [Fact]
+    public void Compare_ParserProducedPayloadContext_AcceptsValidPointer()
+    {
+        const uint blockStart = 0x08421A00u;
+        var heapCapture = new SyntheticExpHeapBuilder(blockStart)
+            .AddBlock(blockStart, "DU", 0x20)
+            .Build();
+        var pointer = Address3DS.FromUInt32(checked(blockStart + (uint)ExpHeapParser.HeaderLength + 4u));
+        var parserContext = ExpHeapParser.FindContainingBlock(
+            heapCapture,
+            pointer,
+            Address3DS.FromUInt32(blockStart));
+        var captureContext = new ArcProbe.Domain.Contracts.HeapPointerContext(
+            parserContext.Pointer,
+            parserContext.BlockStart,
+            parserContext.BlockSize,
+            parserContext.OffsetInStruct,
+            parserContext.Signature);
+        var lookup = CreateLookupGraph();
+
+        var conclusion = ProbeDiffAnalyzer.Compare(
+            CreateProbe("1761", pointer.ToUInt32(), captureContext),
+            lookup.Snapshot,
+            CreateStaticAnalysis());
+
+        Assert.True(parserContext.IsFound);
+        Assert.Equal(Address3DS.FromUInt32(blockStart), parserContext.BlockStart);
+        Assert.Equal(4u, parserContext.OffsetInStruct);
+        Assert.Equal("NATIVE_LOOKUP_REGISTERED", conclusion.Code);
+    }
+
+    [Fact]
     public void Compare_RegisteredLookupWithZeroReturn_ReturnsMismatchConclusion()
     {
         var lookup = CreateLookupGraph();
@@ -138,10 +172,159 @@ public sealed class ProbeDiffAnalyzerTests
             reference => reference.Contains("LookupTable:command:1761->native:500", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public void Compare_NativeCodeLookupSource_DoesNotRegisterBattleCommand()
+    {
+        var nodes = new[]
+        {
+            new XrefNode(
+                "native:1761",
+                "NativeCode",
+                "1761",
+                "synthetic://native/1761",
+                "source-hash",
+                "{}"),
+            new XrefNode(
+                "native:500",
+                "NativeCode",
+                "500",
+                "synthetic://native/500",
+                "target-hash",
+                "{}"),
+        };
+        var edges = new[]
+        {
+            new XrefEdge("native:1761", "native:500", "LookupTable", "{}"),
+        };
+
+        var conclusion = ProbeDiffAnalyzer.Compare(
+            CreateProbe("1761", 0, heapContext: null),
+            new XrefSnapshot(nodes, edges, EmptyHashes()),
+            CreateStaticAnalysis());
+
+        Assert.Equal("NATIVE_LOOKUP_UNREGISTERED", conclusion.Code);
+    }
+
+    [Fact]
+    public void Compare_ReversedLookupEdge_DoesNotRegisterBattleCommand()
+    {
+        var lookup = CreateLookupGraph();
+        var reversed = new XrefEdge(
+            "native:500",
+            "command:1761",
+            "LookupTable",
+            "{}");
+
+        var conclusion = ProbeDiffAnalyzer.Compare(
+            CreateProbe("1761", 0, heapContext: null),
+            new XrefSnapshot(lookup.Nodes, [reversed], EmptyHashes()),
+            CreateStaticAnalysis());
+
+        Assert.Equal("NATIVE_LOOKUP_UNREGISTERED", conclusion.Code);
+    }
+
+    [Fact]
+    public void Compare_ForeignBattleCommandSource_DoesNotRegisterLookup()
+    {
+        var nodes = new[]
+        {
+            new XrefNode(
+                "command:1761",
+                "BattleCommand",
+                "999",
+                "synthetic://command/999",
+                "source-hash",
+                "{}"),
+            new XrefNode(
+                "native:500",
+                "NativeCode",
+                "500",
+                "synthetic://native/500",
+                "target-hash",
+                "{}"),
+        };
+        var edges = new[]
+        {
+            new XrefEdge(
+                "command:1761",
+                "native:500",
+                "LookupTable",
+                "{\"commandId\":1761}"),
+        };
+
+        var conclusion = ProbeDiffAnalyzer.Compare(
+            CreateProbe("1761", 0, heapContext: null),
+            new XrefSnapshot(nodes, edges, EmptyHashes()),
+            CreateStaticAnalysis());
+
+        Assert.Equal("NATIVE_LOOKUP_UNREGISTERED", conclusion.Code);
+    }
+
+    [Fact]
+    public void Compare_FailedCleanupCapture_ReturnsInsufficientEnvironmentConclusion()
+    {
+        var conclusion = ProbeDiffAnalyzer.Compare(
+            CreateProbe(
+                "1761",
+                0,
+                heapContext: null,
+                detachedCleanly: false,
+                diagnostics:
+                [
+                    new Diagnostic(
+                        "GDB_DETACH_FAILED",
+                        DiagnosticSeverity.Error,
+                        "GDB/MI cleanup",
+                        "Successful detach",
+                        "No detach acknowledgement",
+                        "Retry after stopping the target."),
+                ]),
+            CreateSnapshot(),
+            CreateStaticAnalysis());
+
+        Assert.Equal("INSUFFICIENT_ENVIRONMENT", conclusion.Code);
+        Assert.Contains(
+            conclusion.References,
+            reference => reference == "environment:detached-cleanly=false");
+    }
+
+    [Theory]
+    [InlineData("GDB_CLEANUP_DIAGNOSTIC", DiagnosticSeverity.Warning)]
+    [InlineData("GDB_MEMORY_CAPTURE_FAILED", DiagnosticSeverity.Error)]
+    public void Compare_CaptureDiagnosticIndicatingInvalidEvidence_ReturnsInsufficientEnvironmentConclusion(
+        string code,
+        DiagnosticSeverity severity)
+    {
+        var conclusion = ProbeDiffAnalyzer.Compare(
+            CreateProbe(
+                "1761",
+                0,
+                heapContext: null,
+                diagnostics:
+                [
+                    new Diagnostic(
+                        code,
+                        severity,
+                        "GDB/MI capture",
+                        "Valid capture evidence",
+                        "Incomplete capture",
+                        "Repeat the capture after resolving the environment error."),
+                ]),
+            CreateSnapshot(),
+            CreateStaticAnalysis());
+
+        Assert.Equal("INSUFFICIENT_ENVIRONMENT", conclusion.Code);
+        Assert.Contains(
+            conclusion.References,
+            reference => reference.StartsWith("environment:diagnostic:", StringComparison.Ordinal));
+    }
+
     private static ProbeCaptureResult CreateProbe(
         string r1Decimal,
         uint returnValue,
-        ArcProbe.Domain.Contracts.HeapPointerContext? heapContext)
+        ArcProbe.Domain.Contracts.HeapPointerContext? heapContext,
+        bool detachedCleanly = true,
+        IEnumerable<Diagnostic>? diagnostics = null)
     {
         var hit = new ProbeCaptureHit(
             0,
@@ -156,15 +339,15 @@ public sealed class ProbeDiffAnalyzerTests
         return new ProbeCaptureResult(
             TargetAddress,
             "NativeLookup",
-            detachedCleanly: true,
+            detachedCleanly,
             [hit],
-            []);
+            diagnostics ?? []);
     }
 
     private static ArcProbe.Domain.Contracts.HeapPointerContext CreateValidHeapContext() =>
         new(
             HeapPointer,
-            HeapPointer,
+            Address3DS.FromUInt32(checked(HeapPointer.ToUInt32() - (uint)ExpHeapParser.HeaderLength)),
             0x20,
             0,
             "DU");

@@ -1,7 +1,8 @@
 using System.Globalization;
-using System.Text.Json;
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
+using ArcProbe.Domain.Diagnostics;
+using ArcProbe.DynamicProbe.Heap;
 
 namespace ArcProbe.DynamicProbe.Diff;
 
@@ -15,6 +16,14 @@ public static class ProbeDiffAnalyzer
         ArgumentNullException.ThrowIfNull(capture);
         ArgumentNullException.ThrowIfNull(snapshot);
         ArgumentNullException.ThrowIfNull(staticAnalysis);
+
+        if (HasInvalidCaptureEnvironment(capture))
+        {
+            return new ProbeDiffConclusion(
+                ProbeDiffConclusionCodes.InsufficientEnvironment,
+                "Capture evidence cannot be analyzed because the capture environment or cleanup did not complete cleanly.",
+                CreateEnvironmentReferences(capture));
+        }
 
         if (capture.Hits.Count == 0)
         {
@@ -150,12 +159,16 @@ public static class ProbeDiffAnalyzer
             return HeapEvaluation.Invalid;
         }
 
-        if (context.Pointer.ToUInt32() < context.BlockStart.ToUInt32())
+        var payloadStart = (ulong)context.BlockStart.ToUInt32() + (uint)ExpHeapParser.HeaderLength;
+        var pointer = context.Pointer.ToUInt32();
+        if (payloadStart > uint.MaxValue ||
+            payloadStart + context.BlockSize > (ulong)uint.MaxValue + 1 ||
+            pointer < payloadStart)
         {
             return HeapEvaluation.Invalid;
         }
 
-        var pointerOffset = context.Pointer.ToUInt32() - context.BlockStart.ToUInt32();
+        var pointerOffset = pointer - payloadStart;
         return pointerOffset == context.OffsetInStruct
             ? HeapEvaluation.Valid
             : HeapEvaluation.Invalid;
@@ -222,91 +235,40 @@ public static class ProbeDiffAnalyzer
     {
         var nodesById = nodes
             .GroupBy(node => node.Id, StringComparer.Ordinal)
+            .Where(group => group.Count() == 1)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
         return edges
             .Where(edge => IsLookupRelation(edge.Relation))
-            .Where(edge => EdgeReferencesCommandId(edge, nodesById, commandId))
+            .Where(edge => IsBattleCommandLookupSource(edge.SourceId, nodesById, commandId))
             .DistinctBy(CreateEdgeIdentity)
             .OrderBy(CreateEdgeIdentity, StringComparer.Ordinal)
             .ToArray();
     }
 
-    private static bool EdgeReferencesCommandId(
-        XrefEdge edge,
+    private static bool IsBattleCommandLookupSource(
+        string sourceId,
         IReadOnlyDictionary<string, XrefNode> nodesById,
-        uint commandId)
+        uint commandId) =>
+        nodesById.TryGetValue(sourceId, out var source) &&
+        IsBattleCommandKind(source.Kind) &&
+        TryReadCommandDomainKey(source.DomainKey, out var sourceCommandId) &&
+        sourceCommandId == commandId;
+
+    private static bool IsBattleCommandKind(string kind) =>
+        !string.IsNullOrWhiteSpace(kind) &&
+        NormalizeToken(kind).Equals("BattleCommand", StringComparison.OrdinalIgnoreCase);
+
+    private static bool TryReadCommandDomainKey(string domainKey, out uint commandId)
     {
-        if (nodesById.TryGetValue(edge.SourceId, out var source) &&
-            NodeReferencesCommandId(source, commandId))
+        if (TryParseUInt32(domainKey, out commandId))
         {
             return true;
         }
 
-        return IdReferencesCommandId(edge.SourceId, commandId) ||
-               ArgumentsReferenceCommandId(edge.ArgumentsJson, commandId);
-    }
-
-    private static bool NodeReferencesCommandId(XrefNode node, uint commandId) =>
-        TryParseUInt32(node.DomainKey, out var domainKey) && domainKey == commandId ||
-        IdReferencesCommandId(node.Id, commandId);
-
-    private static bool IdReferencesCommandId(string id, uint commandId)
-    {
-        var separator = id.LastIndexOf(':');
-        if (separator < 0 || separator == id.Length - 1)
-        {
-            return false;
-        }
-
-        return TryParseUInt32(id[(separator + 1)..], out var parsed) && parsed == commandId;
-    }
-
-    private static bool ArgumentsReferenceCommandId(string argumentsJson, uint commandId)
-    {
-        if (string.IsNullOrWhiteSpace(argumentsJson))
-        {
-            return false;
-        }
-
-        try
-        {
-            using var document = JsonDocument.Parse(argumentsJson);
-            return ArgumentsReferenceCommandId(document.RootElement, commandId);
-        }
-        catch (JsonException)
-        {
-            return false;
-        }
-    }
-
-    private static bool ArgumentsReferenceCommandId(JsonElement element, uint commandId)
-    {
-        if (element.ValueKind == JsonValueKind.Object)
-        {
-            foreach (var property in element.EnumerateObject())
-            {
-                if ((property.Name.Equals("commandId", StringComparison.OrdinalIgnoreCase) ||
-                     property.Name.Equals("dynamicCommandId", StringComparison.OrdinalIgnoreCase)) &&
-                    JsonValueReferencesCommandId(property.Value, commandId))
-                {
-                    return true;
-                }
-            }
-        }
-
-        return false;
-    }
-
-    private static bool JsonValueReferencesCommandId(JsonElement value, uint commandId)
-    {
-        if (value.ValueKind == JsonValueKind.Number && value.TryGetUInt32(out var number))
-        {
-            return number == commandId;
-        }
-
-        return value.ValueKind == JsonValueKind.String &&
-               TryParseUInt32(value.GetString(), out var parsed) &&
-               parsed == commandId;
+        const string prefix = "command:";
+        return domainKey is not null &&
+               domainKey.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+               TryParseUInt32(domainKey[prefix.Length..], out commandId);
     }
 
     private static bool IsLookupRelation(string relation)
@@ -316,10 +278,12 @@ public static class ProbeDiffAnalyzer
             return false;
         }
 
-        var normalized = string.Concat(
-            relation.Where(character => char.IsAsciiLetterOrDigit(character)));
+        var normalized = NormalizeToken(relation);
         return normalized.Equals("LookupTable", StringComparison.OrdinalIgnoreCase);
     }
+
+    private static string NormalizeToken(string value) =>
+        string.Concat(value.Where(character => char.IsAsciiLetterOrDigit(character)));
 
     private static void AddLookupReferences(
         List<string> references,
@@ -351,6 +315,30 @@ public static class ProbeDiffAnalyzer
     private static string EscapeReference(string value) =>
         value.Replace("\r", "\\r", StringComparison.Ordinal)
             .Replace("\n", "\\n", StringComparison.Ordinal);
+
+    private static bool HasInvalidCaptureEnvironment(ProbeCaptureResult capture) =>
+        !capture.DetachedCleanly || capture.Diagnostics.Any(IsInvalidEvidenceDiagnostic);
+
+    private static bool IsInvalidEvidenceDiagnostic(Diagnostic diagnostic) =>
+        diagnostic.Severity == DiagnosticSeverity.Error ||
+        string.Equals(diagnostic.Code, "GDB_CLEANUP_DIAGNOSTIC", StringComparison.Ordinal) ||
+        string.Equals(diagnostic.Code, "GDB_DETACH_FAILED", StringComparison.Ordinal);
+
+    private static IReadOnlyList<string> CreateEnvironmentReferences(ProbeCaptureResult capture)
+    {
+        var references = new List<string>
+        {
+            $"environment:detached-cleanly={capture.DetachedCleanly.ToString().ToLowerInvariant()}",
+        };
+        references.AddRange(
+            capture.Diagnostics
+                .Where(IsInvalidEvidenceDiagnostic)
+                .Select(diagnostic =>
+                    $"environment:diagnostic:{diagnostic.Severity.ToString().ToLowerInvariant()}:{EscapeReference(diagnostic.Code ?? string.Empty)}")
+                .Order(StringComparer.Ordinal)
+                .Distinct(StringComparer.Ordinal));
+        return references;
+    }
 
     private static HitEvaluation Create(
         int hitIndex,
