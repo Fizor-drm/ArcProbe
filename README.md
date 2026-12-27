@@ -27,6 +27,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\v
 
 Before running commands, the gate backs up each project's complete existing `bin`, `obj`, and `TestResults` trees. Its `finally` path removes new smoke inputs and output roots, then restores every pre-existing tree exactly, including user files and empty directories. Generated output is never committed.
 
+Artifact cleanup never follows or replaces a reparse point. A junction, symbolic link, or other `ReparsePoint` used as a root or found below `bin`, `obj`, or `TestResults` causes the gate to fail closed with a nonzero exit before that link or anything it targets is modified.
+
 The smoke path does not require or launch Rizin, GDB, or Ghidra. Real title files are prohibited; see [the synthetic fixture policy](tests/ArcProbe.Tests.Synthetic/README.md).
 
 ## License gate
@@ -46,5 +48,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\c
 ```
 
 Like the verification gate, the license audit backs up each project's complete existing `bin`, `obj`, and `TestResults` trees. Its `finally` path removes new output roots and restores pre-existing trees exactly.
+
+It uses the same fail-closed reparse-point checks during snapshot, backup, cleanup, and restoration.
 
 The license audit runs its negative self-tests on every invocation. To run only those checks, use `build/check-licenses.ps1 -SelfTest`.
