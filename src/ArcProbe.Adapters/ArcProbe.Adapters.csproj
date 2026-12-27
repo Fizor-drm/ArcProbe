@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\ArcProbe.Domain\ArcProbe.Domain.csproj" />
+    <ProjectReference Include="..\ArcProbe.Vfs\ArcProbe.Vfs.csproj" />
   </ItemGroup>
 
   <PropertyGroup>
