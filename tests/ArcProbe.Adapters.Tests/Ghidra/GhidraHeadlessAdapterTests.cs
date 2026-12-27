@@ -7,6 +7,7 @@ namespace ArcProbe.Adapters.Tests.Ghidra;
 public sealed class GhidraHeadlessAdapterTests
 {
     private const ulong TargetAddress = 0x004EBA0C;
+    private const string CacheDirectory = "D:/synthetic/cache";
     private const string GhidraJson =
         "{" +
         "\"address\":\"0x004EBA0C\"," +
@@ -27,7 +28,8 @@ public sealed class GhidraHeadlessAdapterTests
             maxCapturedBytes: 4096,
             projectName: "SyntheticProject",
             postScriptName: "SyntheticDecompile.py",
-            scriptDirectory: "synthetic-scripts");
+            scriptDirectory: "synthetic-scripts",
+            cacheDirectory: CacheDirectory);
         var request = CreateRequest();
 
         var result = await adapter.DecompileAsync(request);
@@ -80,7 +82,10 @@ public sealed class GhidraHeadlessAdapterTests
     {
         const string malformed = "{\"address\":\"0x004EBA0C\",\"function\":{\"name\":\"OnlyName\"}}";
         var runner = new FakeExternalProcessRunner([CreateSuccess(malformed)]);
-        var adapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", runner);
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            runner,
+            cacheDirectory: CacheDirectory);
 
         var exception = await Assert.ThrowsAsync<GhidraAdapterException>(
             () => adapter.DecompileAsync(CreateRequest()));
@@ -97,20 +102,29 @@ public sealed class GhidraHeadlessAdapterTests
     {
         var timedOutRunner = new FakeExternalProcessRunner(
             [new ProcessResult(-1, "partial", "late", TimeSpan.FromSeconds(2), timedOut: true)]);
-        var timeoutAdapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", timedOutRunner);
+        var timeoutAdapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            timedOutRunner,
+            cacheDirectory: CacheDirectory);
 
         var timeout = await Assert.ThrowsAsync<GhidraAdapterException>(
             () => timeoutAdapter.DecompileAsync(CreateRequest()));
         Assert.Equal(GhidraAdapterFailureKind.TimedOut, timeout.FailureKind);
+        Assert.True(timeout.TimedOut);
+        Assert.Equal(TimeSpan.FromSeconds(2), timeout.Duration);
         Assert.Equal("late", timeout.Diagnostic.Actual);
 
         var truncatedRunner = new FakeExternalProcessRunner(
             [new ProcessResult(0, "partial", string.Empty, TimeSpan.FromMilliseconds(4), false, outputTruncated: true)]);
-        var outputAdapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", truncatedRunner);
+        var outputAdapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            truncatedRunner,
+            cacheDirectory: CacheDirectory);
 
         var outputLimit = await Assert.ThrowsAsync<GhidraAdapterException>(
             () => outputAdapter.DecompileAsync(CreateRequest()));
         Assert.Equal(GhidraAdapterFailureKind.OutputLimitExceeded, outputLimit.FailureKind);
+        Assert.True(outputLimit.OutputTruncated);
         Assert.Equal("partial", outputLimit.RawOutput);
     }
 
@@ -119,20 +133,173 @@ public sealed class GhidraHeadlessAdapterTests
     {
         var runner = new FakeExternalProcessRunner(
             [new ProcessResult(23, string.Empty, "script failed", TimeSpan.FromMilliseconds(5), false)]);
-        var adapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", runner);
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            runner,
+            cacheDirectory: CacheDirectory);
 
         var exception = await Assert.ThrowsAsync<GhidraAdapterException>(
             () => adapter.DecompileAsync(CreateRequest()));
 
         Assert.Equal(GhidraAdapterFailureKind.NonZeroExit, exception.FailureKind);
         Assert.Equal(23, exception.ExitCode);
+        Assert.Equal(TimeSpan.FromMilliseconds(5), exception.Duration);
         Assert.Equal("script failed", exception.StandardError);
         Assert.Equal("script failed", exception.Diagnostic.Actual);
     }
 
-    private static GhidraRequest CreateRequest() =>
+    [Fact]
+    public async Task DecompileAsync_CountsUtf8BytesInsteadOfTrustingOnlyTruncatedFlag()
+    {
+        var oversizedOutput = new string('é', 17);
+        var runner = new FakeExternalProcessRunner(
+            [new ProcessResult(0, oversizedOutput, string.Empty, TimeSpan.FromMilliseconds(3), false)]);
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            runner,
+            maxCapturedBytes: 32,
+            cacheDirectory: CacheDirectory);
+
+        var exception = await Assert.ThrowsAsync<GhidraAdapterException>(
+            () => adapter.DecompileAsync(CreateRequest()));
+
+        Assert.Equal(GhidraAdapterFailureKind.OutputLimitExceeded, exception.FailureKind);
+        Assert.Contains("34 captured bytes", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(oversizedOutput, exception.RawOutput);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_MapsRunnerExceptionAndRetainsEmbeddedProcessResult()
+    {
+        var processResult = new ProcessResult(
+            exitCode: 9,
+            "partial-output",
+            "runner-stderr",
+            TimeSpan.FromMilliseconds(17),
+            timedOut: false,
+            outputTruncated: true);
+        var runnerFailure = new InvalidOperationException("runner cleanup failed");
+        runnerFailure.Data["ProcessResult"] = processResult;
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            new ThrowingExternalProcessRunner(runnerFailure),
+            cacheDirectory: CacheDirectory);
+
+        var exception = await Assert.ThrowsAsync<GhidraAdapterException>(
+            () => adapter.DecompileAsync(CreateRequest()));
+
+        Assert.Equal(GhidraAdapterFailureKind.RunnerFailure, exception.FailureKind);
+        Assert.Equal(9, exception.ExitCode);
+        Assert.Equal(TimeSpan.FromMilliseconds(17), exception.Duration);
+        Assert.Equal("runner-stderr", exception.StandardError);
+        Assert.True(exception.OutputTruncated);
+        Assert.Equal(processResult.StandardOutput, exception.RawOutput);
+        Assert.Contains("runner cleanup failed", exception.Diagnostic.Actual, StringComparison.Ordinal);
+        Assert.Same(runnerFailure, exception.InnerException);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_MapsStartFailureWithoutProcessResultToTypedDiagnostic()
+    {
+        var runnerFailure = new InvalidOperationException("could not start analyzeHeadless");
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            new ThrowingExternalProcessRunner(runnerFailure),
+            cacheDirectory: CacheDirectory);
+
+        var exception = await Assert.ThrowsAsync<GhidraAdapterException>(
+            () => adapter.DecompileAsync(CreateRequest()));
+
+        Assert.Equal(GhidraAdapterFailureKind.RunnerFailure, exception.FailureKind);
+        Assert.Null(exception.ExitCode);
+        Assert.Equal(TimeSpan.Zero, exception.Duration);
+        Assert.Null(exception.RawOutput);
+        Assert.False(exception.TimedOut);
+        Assert.False(exception.OutputTruncated);
+        Assert.Contains("could not start analyzeHeadless", exception.StandardError, StringComparison.Ordinal);
+        Assert.Equal(GhidraHeadlessAdapter.AdapterErrorCode, exception.Diagnostic.Code);
+        Assert.Same(runnerFailure, exception.InnerException);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_RejectsProjectDirectoryOutsideCacheBeforeInvocation()
+    {
+        var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            runner,
+            cacheDirectory: CacheDirectory);
+        var outsideRequest = CreateRequest(projectDirectory: "D:/synthetic/source/ghidra-project");
+        var traversalRequest = CreateRequest(projectDirectory: $"{CacheDirectory}/../source/ghidra-project");
+
+        await Assert.ThrowsAsync<ArgumentException>(() => adapter.DecompileAsync(outsideRequest));
+        await Assert.ThrowsAsync<ArgumentException>(() => adapter.DecompileAsync(traversalRequest));
+        Assert.Empty(runner.Specifications);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_RejectsMissingCacheDirectoryBeforeInvocation()
+    {
+        var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
+        var adapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", runner);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => adapter.DecompileAsync(CreateRequest()));
+
+        Assert.Contains("cache directory", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Empty(runner.Specifications);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_ObservesCancellationRaisedByCacheReadProcessAndCacheWrite()
+    {
+        var readRequest = CreateRequest();
+        using (var readCancellation = new CancellationTokenSource())
+        {
+            var readCache = new InMemoryCache
+            {
+                CachedResult = CreateResult(),
+                OnGet = readCancellation.Cancel,
+            };
+            var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
+            var adapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", runner, readCache);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => adapter.DecompileAsync(readRequest, readCancellation.Token));
+            Assert.Empty(runner.Specifications);
+        }
+
+        using (var processCancellation = new CancellationTokenSource())
+        {
+            var runner = new CancelingExternalProcessRunner(
+                processCancellation,
+                CreateSuccess(GhidraJson));
+            var adapter = new GhidraHeadlessAdapter(
+                "analyzeHeadless.bat",
+                runner,
+                cacheDirectory: CacheDirectory);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => adapter.DecompileAsync(readRequest, processCancellation.Token));
+            Assert.Equal(1, runner.RunCount);
+        }
+
+        using (var writeCancellation = new CancellationTokenSource())
+        {
+            var writeCache = new InMemoryCache { OnPut = writeCancellation.Cancel };
+            var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
+            var adapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", runner, writeCache);
+
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(
+                () => adapter.DecompileAsync(readRequest, writeCancellation.Token));
+            Assert.Single(runner.Specifications);
+            Assert.Equal(1, writeCache.PutCount);
+        }
+    }
+
+    private static GhidraRequest CreateRequest(string? projectDirectory = null) =>
         new(
-            "D:/synthetic/ghidra-project",
+            projectDirectory ?? $"{CacheDirectory}/ghidra-project",
             "D:/synthetic/code.bin",
             TargetAddress,
             inputSha256: new string('a', 64),
@@ -142,6 +309,13 @@ public sealed class GhidraHeadlessAdapterTests
 
     private static ProcessResult CreateSuccess(string output) =>
         new(0, output, string.Empty, TimeSpan.FromMilliseconds(12), timedOut: false);
+
+    private static GhidraResult CreateResult() =>
+        new(
+            TargetAddress,
+            new GhidraFunctionMetadata("MenuIcon_Update", "void MenuIcon_Update(void)", "void", "__cdecl", false),
+            "void MenuIcon_Update(void)\n{\n}",
+            [new GhidraLocalType("MenuIconState", "struct MenuIconState;")]);
 
     private sealed class FakeExternalProcessRunner(IEnumerable<ProcessResult> results) : IExternalProcessRunner
     {
@@ -159,9 +333,42 @@ public sealed class GhidraHeadlessAdapterTests
         }
     }
 
+    private sealed class ThrowingExternalProcessRunner(Exception failure) : IExternalProcessRunner
+    {
+        public Task<ProcessResult> RunAsync(
+            ProcessSpec specification,
+            CancellationToken cancellationToken = default)
+        {
+            return Task.FromException<ProcessResult>(failure);
+        }
+    }
+
+    private sealed class CancelingExternalProcessRunner(
+        CancellationTokenSource cancellationSource,
+        ProcessResult result) : IExternalProcessRunner
+    {
+        public int RunCount { get; private set; }
+
+        public Task<ProcessResult> RunAsync(
+            ProcessSpec specification,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RunCount++;
+            cancellationSource.Cancel();
+            return Task.FromResult(result);
+        }
+    }
+
     private sealed class InMemoryCache : IGhidraAnalysisCache
     {
-        private GhidraResult? _result;
+        public string CacheDirectory => GhidraHeadlessAdapterTests.CacheDirectory;
+
+        public GhidraResult? CachedResult { get; set; }
+
+        public Action? OnGet { get; set; }
+
+        public Action? OnPut { get; set; }
 
         public int PutCount { get; private set; }
 
@@ -170,7 +377,8 @@ public sealed class GhidraHeadlessAdapterTests
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(_result);
+            OnGet?.Invoke();
+            return Task.FromResult(CachedResult);
         }
 
         public Task PutAsync(
@@ -179,7 +387,8 @@ public sealed class GhidraHeadlessAdapterTests
             CancellationToken cancellationToken = default)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            _result = result;
+            OnPut?.Invoke();
+            CachedResult = result;
             PutCount++;
             return Task.CompletedTask;
         }

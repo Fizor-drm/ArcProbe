@@ -50,9 +50,39 @@ public sealed class AnalysisCacheStoreTests : IDisposable
                 ["analysis"] = "aggressive",
                 ["decompiler"] = "normal",
             });
+        var serializedFirst = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            "{ \"decompiler\": \"normal\", \"analysis\": \"aggressive\" }");
+        var serializedSecond = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            "{\"analysis\":\"aggressive\",\"decompiler\":\"normal\"}");
 
         Assert.Equal(first, second);
         Assert.Equal(first.CacheFileName, second.CacheFileName);
+        Assert.Equal(first, serializedFirst);
+        Assert.Equal(first.CacheFileName, serializedFirst.CacheFileName);
+        Assert.Equal(first, serializedSecond);
+        Assert.Equal(first.CacheFileName, serializedSecond.CacheFileName);
+        var rawOptions = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            " decompiler=normal ");
+        Assert.Equal(
+            rawOptions.CacheFileName,
+            new AnalysisCacheKey(
+                InputSha256,
+                TargetAddress,
+                "12.2",
+                SymbolsHash,
+                "decompiler=normal").CacheFileName);
         const string optionsJson = "{\"analysis\":\"aggressive\",\"decompiler\":\"normal\"}";
         var expected =
             $$"""{"inputSha256":"{{InputSha256}}","virtualAddress":"0x004EBA0C","ghidraVersion":"12.2","symbolsHash":"{{SymbolsHash}}","requestOptions":{{JsonSerializer.Serialize(optionsJson)}}}""";
@@ -72,7 +102,12 @@ public sealed class AnalysisCacheStoreTests : IDisposable
             new AnalysisCacheKey(InputSha256, TargetAddress + 4, "12.2", SymbolsHash, first.RequestOptions),
             differentVersion,
             new AnalysisCacheKey(InputSha256, TargetAddress, "12.2", new string('d', 64), first.RequestOptions),
-            new AnalysisCacheKey(InputSha256, TargetAddress, "12.2", SymbolsHash, "decompiler=aggressive"),
+            new AnalysisCacheKey(
+                InputSha256,
+                TargetAddress,
+                "12.2",
+                SymbolsHash,
+                "{\"decompiler\":\"aggressive\"}"),
         };
         Assert.Equal(5, variations.Select(key => key.CacheFileName).Distinct().Count());
         Assert.DoesNotContain(first.CacheFileName, variations.Select(key => key.CacheFileName));
@@ -94,7 +129,7 @@ public sealed class AnalysisCacheStoreTests : IDisposable
         ]);
         var store = new AnalysisCacheStore(cacheDirectory);
         var adapter = new GhidraHeadlessAdapter("analyzeHeadless.bat", runner, store);
-        var request = CreateRequest(binaryPath);
+        var request = CreateRequest(binaryPath, cacheDirectory);
 
         var first = await adapter.DecompileAsync(request);
         var second = await adapter.DecompileAsync(request);
@@ -139,6 +174,79 @@ public sealed class AnalysisCacheStoreTests : IDisposable
         Assert.Null(await original.GetAsync(key));
     }
 
+    [Fact]
+    public async Task GetAsync_TreatsTruncatedAndInvalidUtf8EntriesAsMissesThenAllowsReplacement()
+    {
+        var cacheDirectory = Path.Combine(_directory, "cache");
+        var store = new AnalysisCacheStore(cacheDirectory);
+        var key = CreateKey();
+        var result = CreateResult();
+        Directory.CreateDirectory(cacheDirectory);
+        var cachePath = Path.Combine(cacheDirectory, key.CacheFileName);
+
+        await File.WriteAllTextAsync(cachePath, "{\"adapterVersion\":\"1.0.0\"");
+        Assert.Null(await store.GetAsync(key));
+        await store.PutAsync(key, result);
+        Assert.Equal(result.Pseudocode, (await store.GetAsync(key))?.Pseudocode);
+
+        await File.WriteAllBytesAsync(cachePath, [0xFF, 0xFE, 0xFD]);
+        Assert.Null(await store.GetAsync(key));
+        await store.PutAsync(key, result);
+        Assert.NotNull(await store.GetAsync(key));
+        Assert.Single(Directory.GetFiles(cacheDirectory));
+    }
+
+    [Fact]
+    public async Task GetAsync_TreatsConcurrentPartialAndUnreadableFilesAsMissesThenReplaces()
+    {
+        var cacheDirectory = Path.Combine(_directory, "cache");
+        var store = new AnalysisCacheStore(cacheDirectory);
+        var key = CreateKey();
+        var result = CreateResult();
+        Directory.CreateDirectory(cacheDirectory);
+        var cachePath = Path.Combine(cacheDirectory, key.CacheFileName);
+        var partialBytes = System.Text.Encoding.UTF8.GetBytes("{\"adapterVersion\":\"1.0.0\"");
+
+        await using (var partialWriter = new FileStream(
+            cachePath,
+            FileMode.Create,
+            FileAccess.ReadWrite,
+            FileShare.ReadWrite | FileShare.Delete))
+        {
+            await partialWriter.WriteAsync(partialBytes);
+            await partialWriter.FlushAsync();
+            Assert.Null(await store.GetAsync(key));
+        }
+
+        await store.PutAsync(key, result);
+        Assert.NotNull(await store.GetAsync(key));
+        await using (var exclusiveReader = new FileStream(
+            cachePath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.None))
+        {
+            Assert.Null(await store.GetAsync(key));
+        }
+
+        await store.PutAsync(key, result);
+        Assert.NotNull(await store.GetAsync(key));
+    }
+
+    [Fact]
+    public async Task PutAsync_WithCanceledTokenDoesNotCreateEntry()
+    {
+        var cacheDirectory = Path.Combine(_directory, "cache");
+        var store = new AnalysisCacheStore(cacheDirectory);
+        using var cancellationSource = new CancellationTokenSource();
+        cancellationSource.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => store.PutAsync(CreateKey(), CreateResult(), cancellationSource.Token));
+
+        Assert.False(Directory.Exists(cacheDirectory));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory))
@@ -148,11 +256,11 @@ public sealed class AnalysisCacheStoreTests : IDisposable
     }
 
     private static AnalysisCacheKey CreateKey() =>
-        new(InputSha256, TargetAddress, "12.2", SymbolsHash, "decompiler=normal");
+        new(InputSha256, TargetAddress, "12.2", SymbolsHash, "{\"decompiler\":\"normal\"}");
 
-    private static GhidraRequest CreateRequest(string binaryPath) =>
+    private static GhidraRequest CreateRequest(string binaryPath, string cacheDirectory) =>
         new(
-            Path.Combine(Path.GetDirectoryName(binaryPath)!, "ghidra-project"),
+            Path.Combine(cacheDirectory, "ghidra-project"),
             binaryPath,
             TargetAddress,
             InputSha256,

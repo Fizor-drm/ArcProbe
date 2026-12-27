@@ -1,6 +1,5 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Identifiers;
@@ -409,220 +408,37 @@ public sealed class SchemaRegistry
             return false;
         }
 
+        byte[] bytes;
         try
         {
-            await using var stream = new FileStream(
-                path,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: 4096,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
-            using var reader = new StreamReader(
-                stream,
-                Encoding.UTF8,
-                detectEncodingFromByteOrderMarks: true,
-                bufferSize: 4096,
-                leaveOpen: false);
-
-            var firstDataRow = true;
-            var addressIndex = 0;
-            var nameIndex = 1;
-            var dataRowCount = 0;
-            var lineNumber = 0;
-
-            while (await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false) is { } line)
-            {
-                lineNumber++;
-                if (string.IsNullOrWhiteSpace(line) || line.TrimStart().StartsWith('#'))
-                {
-                    continue;
-                }
-
-                var fields = ParseCsvLine(line);
-                if (fields is null)
-                {
-                    diagnostics.Add(MalformedAtLine(path, lineNumber, "unterminated quoted CSV field"));
-                    continue;
-                }
-
-                if (firstDataRow)
-                {
-                    firstDataRow = false;
-                    var headerColumns = FindHeaderColumns(fields);
-                    if (headerColumns is not null)
-                    {
-                        if (headerColumns.Value.Address < 0 || headerColumns.Value.Name < 0)
-                        {
-                            diagnostics.Add(MalformedAtLine(
-                                path,
-                                lineNumber,
-                                "the header must contain address and name columns"));
-                        }
-                        else
-                        {
-                            addressIndex = headerColumns.Value.Address;
-                            nameIndex = headerColumns.Value.Name;
-                        }
-
-                        continue;
-                    }
-
-                    if (fields.Length >= 2 &&
-                        !IsHexadecimalAddress(fields[0]) &&
-                        IsHexadecimalAddress(fields[1]))
-                    {
-                        addressIndex = 1;
-                        nameIndex = 0;
-                    }
-                }
-
-                if (fields.Length <= Math.Max(addressIndex, nameIndex))
-                {
-                    diagnostics.Add(MalformedAtLine(
-                        path,
-                        lineNumber,
-                        "each symbol row must contain address and name fields"));
-                    continue;
-                }
-
-                var address = fields[addressIndex].Trim();
-                var name = fields[nameIndex].Trim();
-                if (string.IsNullOrWhiteSpace(address) || string.IsNullOrWhiteSpace(name))
-                {
-                    diagnostics.Add(MalformedAtLine(
-                        path,
-                        lineNumber,
-                        "symbol addresses and names must be non-empty"));
-                    continue;
-                }
-
-                if (!IsHexadecimalAddress(address))
-                {
-                    diagnostics.Add(MalformedAtLine(
-                        path,
-                        lineNumber,
-                        "symbol address must be numeric hexadecimal"));
-                    continue;
-                }
-
-                if (!target.TryAdd(address, name))
-                {
-                    diagnostics.Add(DuplicateAtLine(path, lineNumber, address));
-                    continue;
-                }
-
-                dataRowCount++;
-            }
-
-            if (dataRowCount == 0)
-            {
-                diagnostics.Add(Malformed(path, optional: false, "symbols.csv must contain at least one symbol"));
-                return false;
-            }
-
-            return true;
+            bytes = await File.ReadAllBytesAsync(path, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             diagnostics.Add(Unreadable(path, optional: false));
             return false;
         }
-    }
 
-    private static (int Address, int Name)? FindHeaderColumns(string[] fields)
-    {
-        var address = -1;
-        var name = -1;
-        var foundHeader = false;
-
-        for (var index = 0; index < fields.Length; index++)
+        var parsed = SymbolCsvParser.Parse(bytes, SymbolCsvParseMode.Schema, path);
+        foreach (var issue in parsed.Issues)
         {
-            var field = fields[index].Trim().TrimStart('\uFEFF');
-            if (field.Equals("address", StringComparison.OrdinalIgnoreCase))
-            {
-                address = index;
-                foundHeader = true;
-            }
-            else if (field.Equals("name", StringComparison.OrdinalIgnoreCase) ||
-                     field.Equals("symbol", StringComparison.OrdinalIgnoreCase))
-            {
-                name = index;
-                foundHeader = true;
-            }
+            diagnostics.Add(issue.Kind == SymbolCsvIssueKind.DuplicateAddress
+                ? issue.Diagnostic
+                : issue.LineNumber is not null
+                    ? MalformedAtLine(path, issue.LineNumber.Value, issue.Detail)
+                    : Malformed(path, optional: false, issue.Detail));
         }
 
-        return foundHeader ? (address, name) : null;
-    }
-
-    private static bool IsHexadecimalAddress(string text)
-    {
-        var value = text.Trim();
-        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        foreach (var row in parsed.Rows)
         {
-            value = value[2..];
+            target.TryAdd(row.AddressText, row.SymbolName);
         }
 
-        return value.Length > 0 && value.All(IsAsciiHexDigit);
-    }
-
-    private static bool IsAsciiHexDigit(char character)
-    {
-        return character is >= '0' and <= '9' or
-            >= 'a' and <= 'f' or
-            >= 'A' and <= 'F';
-    }
-
-    private static string[]? ParseCsvLine(string line)
-    {
-        var fields = new List<string>();
-        var field = new StringBuilder();
-        var inQuotes = false;
-
-        for (var index = 0; index < line.Length; index++)
-        {
-            var character = line[index];
-            if (inQuotes)
-            {
-                if (character != '"')
-                {
-                    field.Append(character);
-                }
-                else if (index + 1 < line.Length && line[index + 1] == '"')
-                {
-                    field.Append('"');
-                    index++;
-                }
-                else
-                {
-                    inQuotes = false;
-                }
-
-                continue;
-            }
-
-            if (character == '"' && field.Length == 0)
-            {
-                inQuotes = true;
-            }
-            else if (character == ',')
-            {
-                fields.Add(field.ToString());
-                field.Clear();
-            }
-            else
-            {
-                field.Append(character);
-            }
-        }
-
-        if (inQuotes)
-        {
-            return null;
-        }
-
-        fields.Add(field.ToString());
-        return fields.ToArray();
+        return parsed.Rows.Count > 0;
     }
 
     private static async Task DiscoverOptionalIdDictionariesAsync(
@@ -751,17 +567,6 @@ public sealed class SchemaRegistry
             "unique schema dictionary keys",
             $"duplicate key '{key}'",
             "Remove or merge the duplicate schema entry.");
-    }
-
-    private static Diagnostic DuplicateAtLine(string path, int lineNumber, string key)
-    {
-        return new Diagnostic(
-            DuplicateDataCode,
-            DiagnosticSeverity.Error,
-            $"{path}#line={lineNumber}",
-            "unique symbol addresses",
-            $"duplicate key '{key}'",
-            "Remove or merge the duplicate symbol row.");
     }
 
     private static Diagnostic Unreadable(string path, bool optional)

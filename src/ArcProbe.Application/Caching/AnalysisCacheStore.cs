@@ -69,18 +69,17 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
             bytes = new byte[checked((int)stream.Length)];
             await stream.ReadExactlyAsync(bytes, cancellationToken).ConfigureAwait(false);
         }
-        catch (FileNotFoundException)
-        {
-            return null;
-        }
-        catch (DirectoryNotFoundException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             return null;
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            return ParseEntry(bytes, key);
+            var result = ParseEntry(bytes, key, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return result;
         }
         catch (Exception exception) when (
             exception is JsonException or
@@ -109,6 +108,7 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
         }
 
         var bytes = SerializeEntry(key, result);
+        cancellationToken.ThrowIfCancellationRequested();
         if (bytes.Length > MaximumEntryBytes)
         {
             throw new InvalidDataException(
@@ -116,6 +116,7 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
         }
 
         Directory.CreateDirectory(_cacheDirectory);
+        cancellationToken.ThrowIfCancellationRequested();
         var targetPath = GetCachePath(key);
         var temporaryPath = Path.Combine(
             _cacheDirectory,
@@ -132,11 +133,15 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
                 FileOptions.Asynchronous | FileOptions.WriteThrough))
             {
                 await stream.WriteAsync(bytes, cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
                 stream.Flush(flushToDisk: true);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporaryPath, targetPath, overwrite: true);
+            cancellationToken.ThrowIfCancellationRequested();
         }
         finally
         {
@@ -203,10 +208,16 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
         return buffer.WrittenSpan.ToArray();
     }
 
-    private GhidraResult? ParseEntry(byte[] bytes, AnalysisCacheKey expectedKey)
+    private GhidraResult? ParseEntry(
+        byte[] bytes,
+        AnalysisCacheKey expectedKey,
+        CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var json = StrictUtf8.GetString(bytes);
+        cancellationToken.ThrowIfCancellationRequested();
         using var document = JsonDocument.Parse(json, DocumentOptions);
+        cancellationToken.ThrowIfCancellationRequested();
         var root = RequireObject(document.RootElement, "cache entry");
         if (!string.Equals(ReadRequiredString(root, "adapterVersion"), _adapterVersion, StringComparison.Ordinal) ||
             !string.Equals(ReadRequiredString(root, "schemaVersion"), _schemaVersion, StringComparison.Ordinal))
@@ -254,12 +265,14 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
         var localTypes = new List<GhidraLocalType>();
         foreach (var item in localTypesElement.EnumerateArray())
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var itemObject = RequireObject(item, "local type");
             localTypes.Add(new GhidraLocalType(
                 ReadRequiredString(itemObject, "name"),
                 ReadRequiredString(itemObject, "declaration")));
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         return new GhidraResult(address, function, pseudocode, localTypes);
     }
 

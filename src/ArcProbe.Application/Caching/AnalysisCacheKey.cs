@@ -7,6 +7,13 @@ namespace ArcProbe.Application.Caching;
 
 public sealed record AnalysisCacheKey
 {
+    private static readonly JsonDocumentOptions DocumentOptions = new()
+    {
+        AllowTrailingCommas = false,
+        CommentHandling = JsonCommentHandling.Disallow,
+        MaxDepth = 16,
+    };
+
     public AnalysisCacheKey(
         string inputSha256,
         ulong virtualAddress,
@@ -18,7 +25,7 @@ public sealed record AnalysisCacheKey
         VirtualAddress = virtualAddress;
         GhidraVersion = RequireText(ghidraVersion, nameof(ghidraVersion));
         SymbolsHash = NormalizeSha256(symbolsHash, nameof(symbolsHash));
-        RequestOptions = requestOptions ?? throw new ArgumentNullException(nameof(requestOptions));
+        RequestOptions = CanonicalizeRequestOptions(requestOptions);
     }
 
     public AnalysisCacheKey(
@@ -99,11 +106,77 @@ public sealed record AnalysisCacheKey
             sortedOptions.Add(option.Key, option.Value);
         }
 
+        return SerializeRequestOptions(sortedOptions);
+    }
+
+    public static string CanonicalizeRequestOptions(string requestOptions)
+    {
+        ArgumentNullException.ThrowIfNull(requestOptions);
+        var serialized = requestOptions.Trim();
+        if (serialized.Length == 0)
+        {
+            return "{}";
+        }
+
+        if (serialized[0] != '{')
+        {
+            return serialized;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(serialized, DocumentOptions);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                throw new ArgumentException(
+                    "Request options must be a JSON object whose values are strings.",
+                    nameof(requestOptions));
+            }
+
+            var sortedOptions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                if (string.IsNullOrWhiteSpace(property.Name))
+                {
+                    throw new ArgumentException(
+                        "Request option names cannot be empty.",
+                        nameof(requestOptions));
+                }
+
+                if (property.Value.ValueKind != JsonValueKind.String)
+                {
+                    throw new ArgumentException(
+                        "Request option values must be strings.",
+                        nameof(requestOptions));
+                }
+
+                if (!sortedOptions.TryAdd(property.Name, property.Value.GetString() ?? string.Empty))
+                {
+                    throw new ArgumentException(
+                        $"Request options contain duplicate key '{property.Name}'.",
+                        nameof(requestOptions));
+                }
+            }
+
+            return SerializeRequestOptions(sortedOptions);
+        }
+        catch (JsonException exception)
+        {
+            throw new ArgumentException(
+                "Request options must be valid JSON.",
+                nameof(requestOptions),
+                exception);
+        }
+    }
+
+    private static string SerializeRequestOptions(
+        IReadOnlyDictionary<string, string> requestOptions)
+    {
         using var buffer = new MemoryStream();
         using (var writer = new Utf8JsonWriter(buffer))
         {
             writer.WriteStartObject();
-            foreach (var option in sortedOptions)
+            foreach (var option in requestOptions)
             {
                 writer.WriteString(option.Key, option.Value);
             }

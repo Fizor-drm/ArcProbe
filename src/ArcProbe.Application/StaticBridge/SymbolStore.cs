@@ -2,6 +2,7 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Text;
 using ArcProbe.Domain.Diagnostics;
+using ArcProbe.Domain.Schema;
 
 namespace ArcProbe.Application.StaticBridge;
 
@@ -68,11 +69,11 @@ public sealed record SymbolEntry
 
 public sealed class SymbolStore
 {
-    public const string DefaultFileName = "symbols.csv";
-    public const string DuplicateAddressCode = "L5-SYMBOL-001";
-    public const string InvalidCsvCode = "L5-SYMBOL-002";
+    public const string DefaultFileName = SymbolCsvParser.DefaultFileName;
+    public const string DuplicateAddressCode = SymbolCsvParser.DuplicateAddressCode;
+    public const string InvalidCsvCode = SymbolCsvParser.InvalidCsvCode;
     public const int MaximumFileBytes = 8_388_608;
-    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly UTF8Encoding Utf8WithoutBom = new(false);
 
     private readonly IReadOnlyList<SymbolEntry> _symbols;
     private readonly IReadOnlyDictionary<ulong, SymbolEntry> _symbolsByAddress;
@@ -93,7 +94,18 @@ public sealed class SymbolStore
             ArgumentNullException.ThrowIfNull(symbol);
             if (!byAddress.TryAdd(symbol.Address, symbol))
             {
-                throw DuplicateAddress(sourcePath, lineNumber: null, symbol.Address);
+                var diagnostic = SymbolCsvParser.CreateDuplicateAddressDiagnostic(
+                    sourcePath,
+                    lineNumber: null,
+                    symbol.Address,
+                    previousLineNumber: null);
+                throw new SymbolStoreException(
+                    $"{diagnostic.Code}: {diagnostic.Actual}.",
+                    SymbolStoreFailureKind.DuplicateAddress,
+                    sourcePath,
+                    lineNumber: null,
+                    diagnostic.Code,
+                    diagnostic);
             }
         }
 
@@ -113,87 +125,9 @@ public sealed class SymbolStore
     {
         ArgumentNullException.ThrowIfNull(csv);
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
-
-        if (csv.Length > 0 && csv[0] == '\uFEFF')
-        {
-            csv = csv[1..];
-        }
-
-        var records = ParseRecords(csv, sourcePath);
-        var headerIndex = 0;
-        while (headerIndex < records.Count && IsBlankRecord(records[headerIndex]))
-        {
-            headerIndex++;
-        }
-
-        if (headerIndex == records.Count)
-        {
-            throw InvalidCsv(sourcePath, lineNumber: 1, "symbols.csv is empty");
-        }
-
-        var header = records[headerIndex];
-        if (header.Fields.Length != 3 ||
-            !string.Equals(header.Fields[0], "address", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(header.Fields[1], "symbolName", StringComparison.OrdinalIgnoreCase) ||
-            !string.Equals(header.Fields[2], "kind", StringComparison.OrdinalIgnoreCase))
-        {
-            throw InvalidCsv(
-                sourcePath,
-                header.LineNumber,
-                "the header must be address,symbolName,kind");
-        }
-
-        var symbols = new List<SymbolEntry>();
-        var addresses = new Dictionary<ulong, int>();
-        for (var index = headerIndex + 1; index < records.Count; index++)
-        {
-            var record = records[index];
-            if (IsBlankRecord(record))
-            {
-                continue;
-            }
-
-            if (record.Fields.Length != 3)
-            {
-                throw InvalidCsv(
-                    sourcePath,
-                    record.LineNumber,
-                    "each symbol row must contain address, symbolName, and kind fields");
-            }
-
-            var addressText = record.Fields[0].Trim();
-            var symbolName = record.Fields[1].Trim();
-            var kind = record.Fields[2].Trim();
-            if (!TryParseHexAddress(addressText, out var address))
-            {
-                throw InvalidCsv(
-                    sourcePath,
-                    record.LineNumber,
-                    "symbol addresses must be hexadecimal numbers");
-            }
-
-            if (string.IsNullOrWhiteSpace(symbolName) || string.IsNullOrWhiteSpace(kind))
-            {
-                throw InvalidCsv(
-                    sourcePath,
-                    record.LineNumber,
-                    "symbol names and kinds must be non-empty");
-            }
-
-            if (addresses.TryGetValue(address, out var previousLine))
-            {
-                throw DuplicateAddress(
-                    sourcePath,
-                    record.LineNumber,
-                    address,
-                    previousLine);
-            }
-
-            addresses.Add(address, record.LineNumber);
-            symbols.Add(new SymbolEntry(address, symbolName, kind));
-        }
-
-        return new SymbolStore(symbols, sourcePath);
+        var parsed = SymbolCsvParser.Parse(csv, SymbolCsvParseMode.Shared, sourcePath);
+        ThrowIfIssues(parsed.Issues, sourcePath);
+        return FromParsedRows(parsed.Rows, sourcePath);
     }
 
     public static SymbolStore Import(string csv, string sourcePath = "<memory>") =>
@@ -238,17 +172,10 @@ public sealed class SymbolStore
             throw Unreadable(fullPath, exception);
         }
 
-        string csv;
-        try
-        {
-            csv = StrictUtf8.GetString(bytes);
-        }
-        catch (DecoderFallbackException exception)
-        {
-            throw InvalidCsv(fullPath, lineNumber: null, "symbols.csv must be valid UTF-8", exception);
-        }
-
-        return Parse(csv, fullPath);
+        cancellationToken.ThrowIfCancellationRequested();
+        var parsed = SymbolCsvParser.Parse(bytes, SymbolCsvParseMode.Shared, fullPath);
+        ThrowIfIssues(parsed.Issues, fullPath);
+        return FromParsedRows(parsed.Rows, fullPath);
     }
 
     public static Task<SymbolStore> ImportAsync(
@@ -258,21 +185,15 @@ public sealed class SymbolStore
 
     public string Export()
     {
-        var builder = new StringBuilder();
-        builder.Append("address,symbolName,kind\n");
-        foreach (var symbol in _symbols)
-        {
-            builder.Append(string.Create(
+        var rows = _symbols.Select(symbol => new SymbolCsvRow(
+            symbol.Address,
+            string.Create(
                 CultureInfo.InvariantCulture,
-                $"0x{symbol.Address:X8}"));
-            builder.Append(',');
-            builder.Append(EscapeCsv(symbol.SymbolName));
-            builder.Append(',');
-            builder.Append(EscapeCsv(symbol.Kind));
-            builder.Append('\n');
-        }
-
-        return builder.ToString();
+                $"0x{symbol.Address:X8}"),
+            symbol.SymbolName,
+            symbol.Kind,
+            lineNumber: 0));
+        return SymbolCsvParser.Format(rows);
     }
 
     public string ToCsv() => Export();
@@ -280,7 +201,7 @@ public sealed class SymbolStore
     public void Export(string filePath)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(filePath);
-        File.WriteAllText(Path.GetFullPath(filePath), Export(), StrictUtf8);
+        File.WriteAllText(Path.GetFullPath(filePath), Export(), Utf8WithoutBom);
     }
 
     public Task SaveAsync(string filePath, CancellationToken cancellationToken = default) =>
@@ -295,7 +216,7 @@ public sealed class SymbolStore
         await File.WriteAllTextAsync(
             Path.GetFullPath(filePath),
             Export(),
-            StrictUtf8,
+            Utf8WithoutBom,
             cancellationToken).ConfigureAwait(false);
     }
 
@@ -308,188 +229,38 @@ public sealed class SymbolStore
         return symbol;
     }
 
-    private static List<CsvRecord> ParseRecords(string csv, string sourcePath)
+    private static SymbolStore FromParsedRows(
+        IEnumerable<SymbolCsvRow> rows,
+        string sourcePath)
     {
-        var records = new List<CsvRecord>();
-        var fields = new List<string>();
-        var field = new StringBuilder();
-        var inQuotes = false;
-        var quoteClosed = false;
-        var lineNumber = 1;
-        var recordLineNumber = 1;
-
-        for (var index = 0; index < csv.Length; index++)
-        {
-            var character = csv[index];
-            if (inQuotes)
-            {
-                if (character == '"')
-                {
-                    if (index + 1 < csv.Length && csv[index + 1] == '"')
-                    {
-                        field.Append('"');
-                        index++;
-                    }
-                    else
-                    {
-                        inQuotes = false;
-                        quoteClosed = true;
-                    }
-                }
-                else
-                {
-                    field.Append(character);
-                    if (character == '\n')
-                    {
-                        lineNumber++;
-                    }
-                }
-
-                continue;
-            }
-
-            if (quoteClosed && character is not (',' or '\r' or '\n'))
-            {
-                throw InvalidCsv(
-                    sourcePath,
-                    lineNumber,
-                    "unexpected characters must follow a closing quote with a comma or line ending");
-            }
-
-            if (character == '"')
-            {
-                if (field.Length != 0)
-                {
-                    throw InvalidCsv(sourcePath, lineNumber, "quotes must begin a CSV field");
-                }
-
-                inQuotes = true;
-            }
-            else if (character == ',')
-            {
-                fields.Add(field.ToString());
-                field.Clear();
-                quoteClosed = false;
-            }
-            else if (character is '\r' or '\n')
-            {
-                if (character == '\r' && index + 1 < csv.Length && csv[index + 1] == '\n')
-                {
-                    index++;
-                }
-
-                fields.Add(field.ToString());
-                field.Clear();
-                quoteClosed = false;
-                records.Add(new CsvRecord(fields.ToArray(), recordLineNumber));
-                fields.Clear();
-                lineNumber++;
-                recordLineNumber = lineNumber;
-            }
-            else
-            {
-                field.Append(character);
-            }
-        }
-
-        if (inQuotes)
-        {
-            throw InvalidCsv(sourcePath, lineNumber, "the final CSV field has an unterminated quote");
-        }
-
-        if (field.Length > 0 || fields.Count > 0)
-        {
-            fields.Add(field.ToString());
-            records.Add(new CsvRecord(fields.ToArray(), recordLineNumber));
-        }
-
-        return records;
+        return new SymbolStore(
+            rows.Select(row => new SymbolEntry(
+                row.Address,
+                row.SymbolName,
+                row.Kind ?? throw new InvalidOperationException("A shared symbol row requires a kind."))),
+            sourcePath);
     }
 
-    private static bool IsBlankRecord(CsvRecord record) =>
-        record.Fields.All(string.IsNullOrWhiteSpace);
-
-    private static bool TryParseHexAddress(string text, out ulong address)
+    private static void ThrowIfIssues(
+        IReadOnlyList<SymbolCsvIssue> issues,
+        string sourcePath)
     {
-        address = 0;
-        var value = text;
-        if (value.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+        if (issues.Count == 0)
         {
-            value = value[2..];
+            return;
         }
 
-        return value.Length is > 0 and <= 16 &&
-            ulong.TryParse(value, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out address);
-    }
-
-    private static string EscapeCsv(string value)
-    {
-        if (value.IndexOf(',') < 0 &&
-            value.IndexOf('"') < 0 &&
-            value.IndexOf('\r') < 0 &&
-            value.IndexOf('\n') < 0 &&
-            !char.IsWhiteSpace(value[0]) &&
-            !char.IsWhiteSpace(value[^1]))
-        {
-            return value;
-        }
-
-        return $"\"{value.Replace("\"", "\"\"", StringComparison.Ordinal)}\"";
-    }
-
-    private static SymbolStoreException DuplicateAddress(
-        string sourcePath,
-        int? lineNumber,
-        ulong address,
-        int? previousLine = null)
-    {
-        var addressText = string.Create(CultureInfo.InvariantCulture, $"0x{address:X8}");
-        var detail = previousLine is null
-            ? $"duplicate numeric address {addressText}"
-            : $"duplicate numeric address {addressText}; first declared on line {previousLine}";
-        var location = lineNumber is null
-            ? sourcePath
-            : $"{sourcePath}#line={lineNumber}";
-        var diagnostic = new Diagnostic(
-            DuplicateAddressCode,
-            DiagnosticSeverity.Error,
-            location,
-            "unique numeric symbol addresses",
-            detail,
-            "Remove or merge the duplicate symbol row.");
-        return new SymbolStoreException(
-            $"{DuplicateAddressCode}: {detail}.",
-            SymbolStoreFailureKind.DuplicateAddress,
+        var issue = issues[0];
+        var failureKind = issue.Kind == SymbolCsvIssueKind.DuplicateAddress
+            ? SymbolStoreFailureKind.DuplicateAddress
+            : SymbolStoreFailureKind.InvalidCsv;
+        throw new SymbolStoreException(
+            $"{issue.Diagnostic.Code}: {issue.Detail}.",
+            failureKind,
             sourcePath,
-            lineNumber,
-            DuplicateAddressCode,
-            diagnostic);
-    }
-
-    private static SymbolStoreException InvalidCsv(
-        string sourcePath,
-        int? lineNumber,
-        string detail,
-        Exception? innerException = null)
-    {
-        var location = lineNumber is null
-            ? sourcePath
-            : $"{sourcePath}#line={lineNumber}";
-        var diagnostic = new Diagnostic(
-            InvalidCsvCode,
-            DiagnosticSeverity.Error,
-            location,
-            "address,symbolName,kind rows with numeric addresses",
-            detail,
-            "Correct the symbols.csv row and retry the import.");
-        return new SymbolStoreException(
-            $"{InvalidCsvCode}: {detail}.",
-            SymbolStoreFailureKind.InvalidCsv,
-            sourcePath,
-            lineNumber,
-            InvalidCsvCode,
-            diagnostic,
-            innerException);
+            issue.LineNumber,
+            issue.Diagnostic.Code,
+            issue.Diagnostic);
     }
 
     private static SymbolStoreException FileTooLarge(string sourcePath)
@@ -529,5 +300,4 @@ public sealed class SymbolStore
             innerException);
     }
 
-    private sealed record CsvRecord(string[] Fields, int LineNumber);
 }
