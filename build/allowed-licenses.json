@@ -1,0 +1,131 @@
+{
+  "allowedLicenses": [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC"
+  ],
+  "packages": [
+    {
+      "id": "coverlet.collector",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
+      "id": "Microsoft.CodeCoverage",
+      "license": "MIT",
+      "declaredLicense": "file:LICENSE_MIT.txt"
+    },
+    {
+      "id": "Microsoft.Data.Sqlite",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
+      "id": "Microsoft.Data.Sqlite.Core",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
+      "id": "Microsoft.NET.Test.Sdk",
+      "license": "MIT",
+      "declaredLicense": "file:LICENSE_MIT.txt"
+    },
+    {
+      "id": "Microsoft.TestPlatform.ObjectModel",
+      "license": "MIT",
+      "declaredLicense": "file:LICENSE_MIT.txt"
+    },
+    {
+      "id": "Microsoft.TestPlatform.TestHost",
+      "license": "MIT",
+      "declaredLicense": "file:LICENSE_MIT.txt"
+    },
+    {
+      "id": "Newtonsoft.Json",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
+      "id": "NuGet.Frameworks",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "SQLitePCLRaw.bundle_e_sqlite3",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "SQLitePCLRaw.core",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "SQLitePCLRaw.lib.e_sqlite3",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "SQLitePCLRaw.provider.e_sqlite3",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "System.CommandLine",
+      "license": "MIT",
+      "declaredLicense": "expression:MIT"
+    },
+    {
+      "id": "System.Memory",
+      "license": "MIT",
+      "declaredLicense": "url:https://github.com/dotnet/corefx/blob/master/LICENSE.TXT"
+    },
+    {
+      "id": "System.Reflection.Metadata",
+      "license": "MIT",
+      "declaredLicense": "url:https://github.com/dotnet/corefx/blob/master/LICENSE.TXT"
+    },
+    {
+      "id": "xunit",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "xunit.abstractions",
+      "license": "Apache-2.0",
+      "declaredLicense": "url:https://raw.githubusercontent.com/xunit/xunit/master/license.txt"
+    },
+    {
+      "id": "xunit.analyzers",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "xunit.assert",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "xunit.core",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "xunit.extensibility.core",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "xunit.extensibility.execution",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    },
+    {
+      "id": "xunit.runner.visualstudio",
+      "license": "Apache-2.0",
+      "declaredLicense": "expression:Apache-2.0"
+    }
+  ]
+}
