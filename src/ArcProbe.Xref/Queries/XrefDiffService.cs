@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Xref.Indexing;
+using ArcProbe.Xref.Model;
 using ArcProbe.Xref.Storage;
 
 namespace ArcProbe.Xref.Queries;
@@ -110,7 +111,7 @@ public sealed class XrefDiffService : IXrefDiffQuery
 
     private static bool IsIncludedByQuery(XrefStoredEdge edge, XrefQuery query) =>
         query.IncludeNativeTables ||
-        !string.Equals(edge.RelationKey, "lookuptable", StringComparison.Ordinal);
+        !string.Equals(edge.RelationKey, XrefRelations.LookupTableKey, StringComparison.Ordinal);
 
     private readonly record struct DiffEdgeSignature(
         string RelationKey,

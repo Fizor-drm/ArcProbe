@@ -8,8 +8,9 @@ public sealed record XqCallReference
         string scriptUri,
         string caller,
         string callee,
-        int? sourceLine = null)
-        : this(scriptUri, caller, callerName: null, callee, calleeName: null, sourceLine)
+        int? sourceLine = null,
+        IEnumerable<string>? arguments = null)
+        : this(scriptUri, caller, callerName: null, callee, calleeName: null, sourceLine, arguments)
     {
     }
 
@@ -19,7 +20,8 @@ public sealed record XqCallReference
         string? callerName,
         string calleeSubId,
         string? calleeName,
-        int? sourceLine = null)
+        int? sourceLine = null,
+        IEnumerable<string>? arguments = null)
     {
         if (string.IsNullOrWhiteSpace(scriptUri))
         {
@@ -53,11 +55,12 @@ public sealed record XqCallReference
                 "A source line must be positive when present.");
         }
 
-        ScriptUri = scriptUri;
-        CallerSubId = callerSubId;
-        CallerName = callerName;
-        CalleeSubId = calleeSubId;
-        CalleeName = calleeName;
+        ScriptUri = scriptUri.Trim();
+        CallerSubId = callerSubId.Trim();
+        CallerName = callerName?.Trim();
+        CalleeSubId = calleeSubId.Trim();
+        CalleeName = calleeName?.Trim();
+        Arguments = CopyArguments(arguments);
         SourceLine = sourceLine;
     }
 
@@ -79,5 +82,29 @@ public sealed record XqCallReference
 
     public string Callee => CalleeName ?? CalleeSubId;
 
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Arguments { get; }
+
     public int? SourceLine { get; }
+
+    private static IReadOnlyList<string>? CopyArguments(IEnumerable<string>? arguments)
+    {
+        if (arguments is null)
+        {
+            return null;
+        }
+
+        var copied = new List<string>();
+        foreach (var argument in arguments)
+        {
+            if (string.IsNullOrWhiteSpace(argument))
+            {
+                throw new ArgumentException("A call argument cannot be empty.", nameof(arguments));
+            }
+
+            copied.Add(argument.Trim());
+        }
+
+        return Array.AsReadOnly(copied.ToArray());
+    }
 }

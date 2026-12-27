@@ -43,9 +43,22 @@ public sealed class XqXrefIndexerTests
         Assert.Contains(result.Nodes, node => node.Kind == "UiLayout" && node.SourceUri == layoutUri);
         Assert.Contains(result.Nodes, node => node.Kind == "XqScript" && node.SourceUri == scriptUri);
         var textureEdge = Assert.Single(result.Edges, edge => edge.Relation == XrefRelations.ReferencesTexture);
+        Assert.Equal(string.Concat("ui-layout:", layoutUri), textureEdge.SourceId);
+        Assert.Equal("face-icon-cell:face_icon.xi", textureEdge.TargetId);
         using var metadata = JsonDocument.Parse(textureEdge.ArgumentsJson);
         Assert.Equal(20, metadata.RootElement.GetProperty("cellX").GetInt32());
         Assert.Equal(20, metadata.RootElement.GetProperty("cellY").GetInt32());
+
+        var uiControlsEdge = Assert.Single(
+            result.Edges,
+            edge => edge.Relation == XrefRelations.ControlsUiLayout &&
+                edge.SourceId == string.Concat("ui-layout:", layoutUri));
+        Assert.Equal("face-icon-cell:face_icon.xi", uiControlsEdge.TargetId);
+        var scriptControlsEdge = Assert.Single(
+            result.Edges,
+            edge => edge.Relation == XrefRelations.ControlsUiLayout &&
+                edge.SourceId == "xq-script:sub15470");
+        Assert.Equal(string.Concat("ui-layout:", layoutUri), scriptControlsEdge.TargetId);
     }
 
     [Fact]
@@ -61,9 +74,30 @@ public sealed class XqXrefIndexerTests
         };
         var calls = new[]
         {
-            new XqCallReference(scriptUri, "sub15470", "DrawMenuIcon", "sub15471", "sub15471", 12),
-            new XqCallReference(scriptUri, "sub15470", "DrawMenuIcon", "sub15471", "sub15471", 12),
-            new XqCallReference(scriptUri, "sub15470", "DrawMenuIcon", "sub15472", "CloseMenu", 13),
+            new XqCallReference(
+                scriptUri,
+                "sub15470",
+                "DrawMenuIcon",
+                "sub15471",
+                "sub15471",
+                12,
+                ["actual-slot"]),
+            new XqCallReference(
+                string.Concat(" ", scriptUri, " "),
+                " sub15470 ",
+                " DrawMenuIcon ",
+                " sub15471 ",
+                " sub15471 ",
+                12,
+                [" actual-slot "]),
+            new XqCallReference(
+                scriptUri,
+                "sub15470",
+                "DrawMenuIcon",
+                "sub15472",
+                "CloseMenu",
+                13,
+                ["result"]),
         };
         var constants = new[]
         {
@@ -71,6 +105,8 @@ public sealed class XqXrefIndexerTests
             new XqConstantReference(scriptUri, "sub15470", "OldCommand", "1626", "1626", XqConstantKind.Number, 14),
             new XqConstantReference(scriptUri, "sub15470", null, "0xbcde", "\"0xbcde\"", XqConstantKind.Crc32, 15),
             new XqConstantReference(scriptUri, "sub15470", null, "not-an-id", "\"not-an-id\"", XqConstantKind.String, 16),
+            new XqConstantReference(scriptUri, "sub15470", null, "deadbeef", "\"deadbeef\"", XqConstantKind.String, 17),
+            new XqConstantReference(scriptUri, "sub15470", null, "0xDEADBEEF", "\"0xDEADBEEF\"", XqConstantKind.String, 18),
         };
         var snapshot = new XqXrefIndexer().Index(functions, calls, constants);
 
@@ -92,6 +128,18 @@ public sealed class XqXrefIndexerTests
                 edge.TargetId == "xq-script:sub15471");
         using var unresolvedMetadata = JsonDocument.Parse(unresolvedCall.ArgumentsJson);
         Assert.False(unresolvedMetadata.RootElement.TryGetProperty("calleeMappedName", out _));
+        Assert.Equal("sub15470", unresolvedMetadata.RootElement.GetProperty("callerSubId").GetString());
+        Assert.Equal("sub15471", unresolvedMetadata.RootElement.GetProperty("calleeSubId").GetString());
+        Assert.Equal(
+            ["actual-slot"],
+            unresolvedMetadata.RootElement.GetProperty("arguments")
+                .EnumerateArray()
+                .Select(element => element.GetString()));
+        Assert.DoesNotContain(
+            "slot",
+            unresolvedMetadata.RootElement.GetProperty("arguments")
+                .EnumerateArray()
+                .Select(element => element.GetString()));
         var unresolvedNode = Assert.Single(snapshot.Nodes, node => node.DomainKey == "sub15471");
         using var unresolvedNodeMetadata = JsonDocument.Parse(unresolvedNode.MetadataJson);
         Assert.False(unresolvedNodeMetadata.RootElement.TryGetProperty("mappedName", out _));

@@ -46,20 +46,39 @@ public sealed class UiXrefIndexerTests
         var references = new[]
         {
             Reference("synthetic://ui/z-layout.xa", 0x1234ABCD, "face_icon.xi", 3, 4),
-            Reference("synthetic://ui/a-layout.xa", 0x1234ABCD, "face_icon.xi", 1, 2),
+            Reference(
+                "synthetic://ui/a-layout.xa",
+                0x1234ABCD,
+                "face_icon.xi",
+                1,
+                2,
+                slotIndex: 3,
+                uv: new UvRectangle(0.1f, 0.2f, 0.8f, 0.9f)),
         };
         var snapshot = new UiXrefIndexer().Index(references);
 
         await fixture.IndexAsync(snapshot);
         var result = await fixture.Service.QueryAsync(
             new XrefQuery("face_icon.xi", "FaceIconCell"),
-            [XrefRelations.ReferencesTexture],
+            [XrefRelations.ReferencesTexture, XrefRelations.ControlsUiLayout],
             CancellationToken.None);
 
         Assert.Equal(
             ["synthetic://ui/a-layout.xa", "synthetic://ui/z-layout.xa"],
             result.Nodes.Where(node => node.Kind == "UiLayout").Select(node => node.SourceUri));
         Assert.Equal(2, result.Edges.Count(edge => edge.Relation == XrefRelations.ReferencesTexture));
+        Assert.Equal(2, result.Edges.Count(edge => edge.Relation == XrefRelations.ControlsUiLayout));
+        var controlsEdge = Assert.Single(
+            result.Edges,
+            edge => edge.Relation == XrefRelations.ControlsUiLayout &&
+                edge.SourceId == "ui-layout:synthetic://ui/a-layout.xa");
+        Assert.Equal("face-icon-cell:face_icon.xi", controlsEdge.TargetId);
+        using var controlsMetadata = JsonDocument.Parse(controlsEdge.ArgumentsJson);
+        Assert.Equal(3, controlsMetadata.RootElement.GetProperty("slotIndex").GetInt32());
+        Assert.Equal(0.1f, controlsMetadata.RootElement.GetProperty("uvMinU").GetSingle());
+        Assert.Equal(0.2f, controlsMetadata.RootElement.GetProperty("uvMinV").GetSingle());
+        Assert.Equal(0.8f, controlsMetadata.RootElement.GetProperty("uvMaxU").GetSingle());
+        Assert.Equal(0.9f, controlsMetadata.RootElement.GetProperty("uvMaxV").GetSingle());
     }
 
     private static UiLayoutReference Reference(
@@ -67,15 +86,17 @@ public sealed class UiXrefIndexerTests
         uint crc32,
         string textureName,
         int cellX,
-        int cellY)
+        int cellY,
+        int slotIndex = 0,
+        UvRectangle? uv = null)
     {
         return new UiLayoutReference(
             layoutUri,
             Crc32Id.FromUInt32(crc32),
             textureName,
-            new UvRectangle(0, 0, 1, 1),
+            uv ?? new UvRectangle(0, 0, 1, 1),
             new CellCoordinate(cellX, cellY),
-            slotIndex: 0);
+            slotIndex);
     }
 
     private sealed class Fixture : IDisposable

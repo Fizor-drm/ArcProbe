@@ -38,11 +38,17 @@ public sealed class UiXrefIndexer
                     writer.WriteString("textureName", textureKey);
                     writer.WriteString("textureCrc32", textureCrc32);
                 }));
+            var metadata = CreateReferenceMetadata(reference, textureKey, textureCrc32);
             edges.Add(new XrefEdge(
                 layoutId,
                 cellId,
                 ReferencesTexture,
-                CreateReferenceMetadata(reference, textureKey, textureCrc32)));
+                metadata));
+            edges.Add(new XrefEdge(
+                layoutId,
+                cellId,
+                ControlsUiLayout,
+                metadata));
         }
 
         return XrefGraphSupport.Finish(nodes, edges, inputSha256);

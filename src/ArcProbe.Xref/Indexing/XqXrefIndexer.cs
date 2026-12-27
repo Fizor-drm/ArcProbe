@@ -240,8 +240,8 @@ public sealed class XqXrefIndexer
     {
         return XrefGraphSupport.CreateMetadataJson(writer =>
         {
-            writer.WriteString("callerSubId", evidence.Call.CallerSubId);
-            writer.WriteString("calleeSubId", evidence.Call.CalleeSubId);
+            writer.WriteString("callerSubId", evidence.Caller.SubId);
+            writer.WriteString("calleeSubId", evidence.Callee.SubId);
             XrefGraphSupport.WriteOptionalString(writer, "callerMappedName", evidence.Caller.Name);
             XrefGraphSupport.WriteOptionalString(writer, "calleeMappedName", evidence.Callee.Name);
             if (evidence.Call.SourceLine is not null)
@@ -249,10 +249,10 @@ public sealed class XqXrefIndexer
                 writer.WriteNumber("sourceLine", evidence.Call.SourceLine.Value);
             }
 
-            if (evidence.Caller.Arguments is not null)
+            if (evidence.Call.Arguments is not null)
             {
                 writer.WriteStartArray("arguments");
-                foreach (var argument in evidence.Caller.Arguments)
+                foreach (var argument in evidence.Call.Arguments)
                 {
                     writer.WriteStringValue(argument);
                 }
@@ -304,7 +304,7 @@ public sealed class XqXrefIndexer
             return true;
         }
 
-        if (constant.Kind is XqConstantKind.Crc32 or XqConstantKind.String &&
+        if (constant.Kind == XqConstantKind.Crc32 &&
             TryReadCrc32(constant.Value, out var crc32))
         {
             constantId = new ConstantId("crc32", $"crc32:0x{crc32:X8}");
