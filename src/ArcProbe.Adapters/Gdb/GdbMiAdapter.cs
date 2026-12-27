@@ -10,18 +10,19 @@ namespace ArcProbe.Adapters.Gdb;
 public sealed class GdbMiAdapter : IAsyncDisposable
 {
     private const int MaximumStandardErrorCharacters = 8192;
+    private const int StandardOutputReadBufferSize = 4096;
+    public const int DefaultMaximumStandardOutputBytes = 1_048_576;
+    public const int DefaultMaximumBufferedEventBytes = 262_144;
+    public const int DefaultMaximumBufferedEventCount = 64;
     private readonly IExternalProcessSessionFactory _sessionFactory;
     private readonly TimeSpan _cleanupTimeout;
+    private readonly int _maximumStandardOutputBytes;
+    private readonly int _maximumBufferedEventBytes;
+    private readonly int _maximumBufferedEventCount;
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
     private readonly SemaphoreSlim _commandGate = new(1, 1);
     private readonly ConcurrentDictionary<int, TaskCompletionSource<GdbMiResponse>> _pending = new();
-    private readonly Channel<GdbMiResponse> _events = Channel.CreateUnbounded<GdbMiResponse>(
-        new UnboundedChannelOptions
-        {
-            SingleReader = true,
-            SingleWriter = true,
-            AllowSynchronousContinuations = false,
-        });
+    private readonly Channel<GdbMiResponse> _events;
     private readonly object _cleanupGate = new();
     private readonly object _diagnosticGate = new();
     private readonly List<string> _cleanupDiagnostics = [];
@@ -31,6 +32,9 @@ public sealed class GdbMiAdapter : IAsyncDisposable
     private Task? _standardOutputTask;
     private Task? _standardErrorTask;
     private Task? _cleanupTask;
+    private Exception? _outputLimitFailure;
+    private long _bufferedEventBytes;
+    private int _bufferedEventCount;
     private int _nextToken;
 
     public GdbMiAdapter(
@@ -38,7 +42,10 @@ public sealed class GdbMiAdapter : IAsyncDisposable
         string host,
         int port,
         IExternalProcessSessionFactory sessionFactory,
-        TimeSpan? cleanupTimeout = null)
+        TimeSpan? cleanupTimeout = null,
+        int maximumStandardOutputBytes = DefaultMaximumStandardOutputBytes,
+        int maximumBufferedEventBytes = DefaultMaximumBufferedEventBytes,
+        int maximumBufferedEventCount = DefaultMaximumBufferedEventCount)
     {
         if (string.IsNullOrWhiteSpace(gdbExecutablePath))
         {
@@ -64,11 +71,26 @@ public sealed class GdbMiAdapter : IAsyncDisposable
                 "The cleanup timeout must be positive.");
         }
 
+        ValidatePositiveLimit(maximumStandardOutputBytes, nameof(maximumStandardOutputBytes));
+        ValidatePositiveLimit(maximumBufferedEventBytes, nameof(maximumBufferedEventBytes));
+        ValidatePositiveLimit(maximumBufferedEventCount, nameof(maximumBufferedEventCount));
+
         GdbExecutablePath = gdbExecutablePath;
         Host = host;
         Port = port;
         _sessionFactory = sessionFactory;
         _cleanupTimeout = cleanupTimeout ?? TimeSpan.FromSeconds(5);
+        _maximumStandardOutputBytes = maximumStandardOutputBytes;
+        _maximumBufferedEventBytes = maximumBufferedEventBytes;
+        _maximumBufferedEventCount = maximumBufferedEventCount;
+        _events = Channel.CreateBounded<GdbMiResponse>(
+            new BoundedChannelOptions(maximumBufferedEventCount)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                AllowSynchronousContinuations = false,
+                FullMode = BoundedChannelFullMode.Wait,
+            });
     }
 
     public GdbMiAdapter(
@@ -76,8 +98,19 @@ public sealed class GdbMiAdapter : IAsyncDisposable
         string host,
         int port,
         string gdbExecutablePath = "arm-none-eabi-gdb.exe",
-        TimeSpan? cleanupTimeout = null)
-        : this(gdbExecutablePath, host, port, sessionFactory, cleanupTimeout)
+        TimeSpan? cleanupTimeout = null,
+        int maximumStandardOutputBytes = DefaultMaximumStandardOutputBytes,
+        int maximumBufferedEventBytes = DefaultMaximumBufferedEventBytes,
+        int maximumBufferedEventCount = DefaultMaximumBufferedEventCount)
+        : this(
+            gdbExecutablePath,
+            host,
+            port,
+            sessionFactory,
+            cleanupTimeout,
+            maximumStandardOutputBytes,
+            maximumBufferedEventBytes,
+            maximumBufferedEventCount)
     {
     }
 
@@ -86,6 +119,12 @@ public sealed class GdbMiAdapter : IAsyncDisposable
     public string Host { get; }
 
     public int Port { get; }
+
+    public int MaximumStandardOutputBytes => _maximumStandardOutputBytes;
+
+    public int MaximumBufferedEventBytes => _maximumBufferedEventBytes;
+
+    public int MaximumBufferedEventCount => _maximumBufferedEventCount;
 
     public bool TargetSelected { get; private set; }
 
@@ -131,7 +170,8 @@ public sealed class GdbMiAdapter : IAsyncDisposable
 
             var specification = new ProcessSpec(
                 GdbExecutablePath,
-                ["--interpreter=mi3", "-nx"]);
+                ["--interpreter=mi3", "-nx"],
+                maxCapturedBytes: _maximumStandardOutputBytes);
             var session = await _sessionFactory.StartSessionAsync(specification, cancellationToken);
             _session = session;
             _standardInput = new StreamWriter(
@@ -194,7 +234,11 @@ public sealed class GdbMiAdapter : IAsyncDisposable
 
     public async Task<GdbMiResponse> ReadEventAsync(CancellationToken cancellationToken = default)
     {
-        return await _events.Reader.ReadAsync(cancellationToken);
+        ThrowIfOutputLimitExceeded();
+        var response = await _events.Reader.ReadAsync(cancellationToken);
+        ReleaseBufferedEvent(response);
+        ThrowIfOutputLimitExceeded();
+        return response;
     }
 
     public Task CleanupAsync()
@@ -245,12 +289,10 @@ public sealed class GdbMiAdapter : IAsyncDisposable
 
     private async Task ReadStandardOutputAsync(IExternalProcessSession session)
     {
-        using var reader = new StreamReader(
+        var reader = new BoundedMiLineReader(
             session.StandardOutput,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-            detectEncodingFromByteOrderMarks: false,
-            bufferSize: 4096,
-            leaveOpen: true);
+            _maximumStandardOutputBytes,
+            StandardOutputReadBufferSize);
 
         try
         {
@@ -272,9 +314,20 @@ public sealed class GdbMiAdapter : IAsyncDisposable
                     GdbMiRecordKind.StatusAsync or
                     GdbMiRecordKind.NotificationAsync)
                 {
-                    await _events.Writer.WriteAsync(response);
+                    if (!TryBufferEvent(response))
+                    {
+                        return;
+                    }
                 }
             }
+        }
+        catch (GdbMiOutputBudgetException exception)
+        {
+            CompleteOutput(
+                GdbMiAdapterFailureKind.OutputLimitExceeded,
+                exception.Message,
+                exception);
+            return;
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
         {
@@ -286,6 +339,62 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             GdbMiAdapterFailureKind.ProcessExited,
             "The GDB process ended before the MI session completed.",
             innerException: null);
+    }
+
+    private bool TryBufferEvent(GdbMiResponse response)
+    {
+        var byteCount = Encoding.UTF8.GetByteCount(response.RawText);
+        if (Volatile.Read(ref _bufferedEventCount) >= _maximumBufferedEventCount)
+        {
+            FailEventBudget(
+                $"The buffered GDB/MI async event count exceeded the limit of " +
+                $"{_maximumBufferedEventCount} events.");
+            return false;
+        }
+
+        var bufferedBytes = Interlocked.Add(ref _bufferedEventBytes, byteCount);
+        if (bufferedBytes > _maximumBufferedEventBytes)
+        {
+            Interlocked.Add(ref _bufferedEventBytes, -byteCount);
+            FailEventBudget(
+                $"The buffered GDB/MI async event data exceeded the limit of " +
+                $"{_maximumBufferedEventBytes} bytes.");
+            return false;
+        }
+
+        Interlocked.Increment(ref _bufferedEventCount);
+        if (!_events.Writer.TryWrite(response))
+        {
+            ReleaseBufferedEvent(response);
+            FailEventBudget("The bounded GDB/MI async event buffer rejected a record.");
+            return false;
+        }
+
+        return true;
+    }
+
+    private void ReleaseBufferedEvent(GdbMiResponse response)
+    {
+        Interlocked.Decrement(ref _bufferedEventCount);
+        Interlocked.Add(
+            ref _bufferedEventBytes,
+            -Encoding.UTF8.GetByteCount(response.RawText));
+    }
+
+    private void FailEventBudget(string message)
+    {
+        CompleteOutput(
+            GdbMiAdapterFailureKind.OutputLimitExceeded,
+            message,
+            innerException: null);
+    }
+
+    private void ThrowIfOutputLimitExceeded()
+    {
+        if (Volatile.Read(ref _outputLimitFailure) is { } failure)
+        {
+            ExceptionDispatchInfo.Capture(failure).Throw();
+        }
     }
 
     private async Task ReadStandardErrorAsync(IExternalProcessSession session)
@@ -410,6 +519,11 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             command: null,
             response: null,
             innerException);
+        if (failureKind == GdbMiAdapterFailureKind.OutputLimitExceeded)
+        {
+            Interlocked.CompareExchange(ref _outputLimitFailure, exception, comparand: null);
+        }
+
         foreach (var entry in _pending)
         {
             if (_pending.TryRemove(entry.Key, out var completion))
@@ -435,6 +549,124 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             ? $"{operation} returned {response.RawText}"
             : $"{operation} failed: {response.Message}";
     }
+
+    private static void ValidatePositiveLimit(int value, string parameterName)
+    {
+        if (value <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                parameterName,
+                value,
+                "The configured GDB/MI output limit must be positive.");
+        }
+    }
+
+    private sealed class BoundedMiLineReader
+    {
+        private readonly Stream _stream;
+        private readonly int _maximumBytes;
+        private readonly byte[] _buffer;
+        private readonly MemoryStream _line;
+        private int _bufferOffset;
+        private int _bufferCount;
+        private long _totalBytes;
+
+        public BoundedMiLineReader(Stream stream, int maximumBytes, int bufferSize)
+        {
+            _stream = stream;
+            _maximumBytes = maximumBytes;
+            _buffer = new byte[Math.Min(bufferSize, maximumBytes)];
+            _line = new MemoryStream(Math.Min(bufferSize, maximumBytes));
+        }
+
+        public async ValueTask<string?> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            while (true)
+            {
+                if (_bufferOffset == _bufferCount)
+                {
+                    _bufferCount = await _stream.ReadAsync(_buffer.AsMemory(), cancellationToken);
+                    _bufferOffset = 0;
+                    if (_bufferCount == 0)
+                    {
+                        return _line.Length == 0 ? null : DecodeLine();
+                    }
+                }
+
+                var newlineIndex = Array.IndexOf(
+                    _buffer,
+                    (byte)'\n',
+                    _bufferOffset,
+                    _bufferCount - _bufferOffset);
+                var segmentEnd = newlineIndex >= 0 ? newlineIndex : _bufferCount;
+                AppendSegment(_buffer.AsSpan(_bufferOffset, segmentEnd - _bufferOffset));
+                _bufferOffset = segmentEnd;
+                if (newlineIndex < 0)
+                {
+                    continue;
+                }
+
+                AppendNewline();
+                _bufferOffset++;
+                return DecodeLine();
+            }
+        }
+
+        private void AppendSegment(ReadOnlySpan<byte> segment)
+        {
+            if (_line.Length + segment.Length > _maximumBytes)
+            {
+                throw new GdbMiOutputBudgetException(
+                    $"The raw stdout line exceeded the GDB/MI limit of {_maximumBytes} bytes.");
+            }
+
+            EnsureTotalBudget(segment.Length);
+            _line.Write(segment);
+            _totalBytes += segment.Length;
+        }
+
+        private void AppendNewline()
+        {
+            if (_line.Length + 1 > _maximumBytes)
+            {
+                throw new GdbMiOutputBudgetException(
+                    $"The raw stdout line exceeded the GDB/MI limit of {_maximumBytes} bytes.");
+            }
+
+            EnsureTotalBudget(1);
+            _totalBytes++;
+        }
+
+        private void EnsureTotalBudget(int byteCount)
+        {
+            if (_totalBytes + byteCount > _maximumBytes)
+            {
+                throw new GdbMiOutputBudgetException(
+                    $"The raw stdout total exceeded the GDB/MI limit of {_maximumBytes} bytes.");
+            }
+        }
+
+        private string DecodeLine()
+        {
+            if (!_line.TryGetBuffer(out var buffer))
+            {
+                buffer = new ArraySegment<byte>(_line.ToArray());
+            }
+
+            var line = buffer.AsSpan();
+            if (!line.IsEmpty && line[^1] == (byte)'\r')
+            {
+                line = line[..^1];
+            }
+
+            var value = Encoding.UTF8.GetString(line);
+            _line.SetLength(0);
+            _line.Position = 0;
+            return value;
+        }
+    }
+
+    private sealed class GdbMiOutputBudgetException(string message) : Exception(message);
 }
 
 public enum GdbMiAdapterFailureKind
@@ -444,6 +676,7 @@ public enum GdbMiAdapterFailureKind
     CommandFailed,
     ProtocolError,
     ProcessExited,
+    OutputLimitExceeded,
 }
 
 public sealed class GdbMiAdapterException : Exception

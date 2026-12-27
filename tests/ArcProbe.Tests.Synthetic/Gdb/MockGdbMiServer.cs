@@ -11,6 +11,8 @@ public enum MockGdbMiScenario
     NormalReturnHit,
     Timeout,
     TargetTerminated,
+    OversizedOutputLine,
+    ExcessAsyncOutput,
 }
 
 public sealed record MockGdbMiServerOptions(
@@ -165,7 +167,16 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
                 _lifecycle.Add($"command:{line}");
             }
 
-            await HandleCommandAsync(line, output, cancellationToken);
+            try
+            {
+                await HandleCommandAsync(line, output, cancellationToken);
+            }
+            catch (Exception exception) when (
+                session.TerminationRequested &&
+                exception is ChannelClosedException or IOException or ObjectDisposedException)
+            {
+                break;
+            }
         }
     }
 
@@ -179,6 +190,7 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
 
         if (command.StartsWith("-target-select remote ", StringComparison.Ordinal))
         {
+            await EmitTargetSelectionNoiseAsync(output, cancellationToken);
             await WriteAsync(
                 output,
                 _options.FailTargetSelection
@@ -241,6 +253,26 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
         }
     }
 
+    private async Task EmitTargetSelectionNoiseAsync(
+        StreamWriter output,
+        CancellationToken cancellationToken)
+    {
+        if (_options.Scenario == MockGdbMiScenario.OversizedOutputLine)
+        {
+            await WriteAsync(output, "~" + new string('x', 256), cancellationToken);
+        }
+        else if (_options.Scenario == MockGdbMiScenario.ExcessAsyncOutput)
+        {
+            for (var index = 0; index < 8; index++)
+            {
+                await WriteAsync(
+                    output,
+                    $"=synthetic,index=\"{index}\",payload=\"{new string('x', 32)}\"",
+                    cancellationToken);
+            }
+        }
+    }
+
     private async Task EmitContinueEventAsync(
         int continueNumber,
         StreamWriter output,
@@ -270,6 +302,8 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
                     cancellationToken);
                 break;
             case MockGdbMiScenario.Timeout:
+            case MockGdbMiScenario.OversizedOutputLine:
+            case MockGdbMiScenario.ExcessAsyncOutput:
                 break;
             default:
                 throw new InvalidOperationException("Unsupported mock GDB/MI scenario.");

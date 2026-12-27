@@ -175,6 +175,46 @@ public sealed class GdbOneShotProbeTests
     }
 
     [Fact]
+    public async Task CaptureAsync_OversizedStdoutLine_FailsTypedAndCleansUp()
+    {
+        await using var server = new MockGdbMiServer(
+            new MockGdbMiServerOptions(MockGdbMiScenario.OversizedOutputLine));
+        var (_, probe) = CreateAdapterAndProbe(
+            server,
+            maximumStandardOutputBytes: 128,
+            cleanupTimeout: TimeSpan.FromMilliseconds(50));
+
+        var exception = await Assert.ThrowsAsync<GdbMiAdapterException>(
+            () => probe.CaptureAsync(CreateSpec(), CancellationToken.None));
+
+        Assert.Equal(GdbMiAdapterFailureKind.OutputLimitExceeded, exception.FailureKind);
+        Assert.Contains("raw stdout line", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(128, server.ProcessSpecification?.MaxCapturedBytes);
+        Assert.True(server.ProcessTerminationRequested);
+        AssertCleanupLifecycle(server, expectedDetachedCleanly: true);
+    }
+
+    [Fact]
+    public async Task CaptureAsync_ExcessBufferedAsyncEvents_FailsTypedAndCleansUp()
+    {
+        await using var server = new MockGdbMiServer(
+            new MockGdbMiServerOptions(MockGdbMiScenario.ExcessAsyncOutput));
+        var (_, probe) = CreateAdapterAndProbe(
+            server,
+            maximumStandardOutputBytes: 4096,
+            maximumBufferedEventBytes: 96,
+            cleanupTimeout: TimeSpan.FromMilliseconds(50));
+
+        var exception = await Assert.ThrowsAsync<GdbMiAdapterException>(
+            () => probe.CaptureAsync(CreateSpec(), CancellationToken.None));
+
+        Assert.Equal(GdbMiAdapterFailureKind.OutputLimitExceeded, exception.FailureKind);
+        Assert.Contains("async event", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(server.ProcessTerminationRequested);
+        AssertCleanupLifecycle(server, expectedDetachedCleanly: true);
+    }
+
+    [Fact]
     public async Task CaptureAsync_PartiallyEstablishedSession_CleansUpAndTerminatesProcess()
     {
         await using var server = new MockGdbMiServer(
@@ -191,14 +231,21 @@ public sealed class GdbOneShotProbeTests
 
     private static (GdbMiAdapter Adapter, GdbOneShotProbe Probe) CreateAdapterAndProbe(
         MockGdbMiServer server,
-        TimeSpan? timeout = null)
+        TimeSpan? timeout = null,
+        int maximumStandardOutputBytes = GdbMiAdapter.DefaultMaximumStandardOutputBytes,
+        int maximumBufferedEventBytes = GdbMiAdapter.DefaultMaximumBufferedEventBytes,
+        int maximumBufferedEventCount = GdbMiAdapter.DefaultMaximumBufferedEventCount,
+        TimeSpan? cleanupTimeout = null)
     {
         var adapter = new GdbMiAdapter(
             "arm-none-eabi-gdb.exe",
             "localhost",
             24689,
             server,
-            cleanupTimeout: TimeSpan.FromSeconds(1));
+            cleanupTimeout: cleanupTimeout ?? TimeSpan.FromSeconds(1),
+            maximumStandardOutputBytes: maximumStandardOutputBytes,
+            maximumBufferedEventBytes: maximumBufferedEventBytes,
+            maximumBufferedEventCount: maximumBufferedEventCount);
         return (adapter, new GdbOneShotProbe(adapter, timeout ?? TimeSpan.FromSeconds(5)));
     }
 
