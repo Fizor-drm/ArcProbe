@@ -541,6 +541,7 @@ public static class CommandFactory
                code.StartsWith("L5-CANCEL-", StringComparison.Ordinal) ||
                code.StartsWith("L5-IPS-", StringComparison.Ordinal) ||
                code.StartsWith("L5-PROFILE-", StringComparison.Ordinal) ||
+               code.StartsWith("L5-SCHEMA-", StringComparison.Ordinal) ||
                code.StartsWith("L5-ARCHIVE-", StringComparison.Ordinal) ||
                code is "GDB_TIMEOUT" or
                    "GDB_TARGET_TERMINATED" or

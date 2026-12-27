@@ -11,6 +11,7 @@ using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Identifiers;
+using ArcProbe.Domain.Schema;
 using ArcProbe.Domain.Ui;
 using ArcProbe.Domain.Xref;
 using ArcProbe.Tests.Synthetic.Ui;
@@ -415,6 +416,46 @@ public sealed class UiTraceCommandTests
         using var document = JsonDocument.Parse(result.Output);
         var diagnostic = Assert.Single(document.RootElement.GetProperty("diagnostics").EnumerateArray());
         Assert.Equal(UseCaseDiagnostics.EnvironmentErrorCode, diagnostic.GetProperty("code").GetString());
+        Assert.Equal("ERROR", diagnostic.GetProperty("severity").GetString());
+    }
+
+    [Theory]
+    [InlineData("missing", SchemaRegistry.MissingRequiredFileCode)]
+    [InlineData("invalid", SchemaRegistry.MalformedRequiredDataCode)]
+    public async Task UiTraceRequiredSchemaConfigurationFailureReturnsEnvironmentExitCode(
+        string scenario,
+        string expectedCode)
+    {
+        await using var context = await UiTraceTestContext.CreateAsync();
+        var methodMappingPath = Path.Combine(
+            context.Fixture.SchemaDirectory,
+            "methodMapping.json");
+        if (scenario == "missing")
+        {
+            File.Delete(methodMappingPath);
+        }
+        else
+        {
+            await File.WriteAllTextAsync(methodMappingPath, "[]");
+        }
+
+        var services = CreateServices(
+            context.Fixture,
+            new FixtureXrefQuery(context.Fixture),
+            new RecordingXqAnalyzer());
+
+        var result = await InvokeAsync(
+            services,
+            context.Fixture,
+            "json",
+            includeCell: false,
+            includeComparison: false);
+
+        Assert.Equal(2, result.ExitCode);
+        using var document = JsonDocument.Parse(result.Output);
+        var diagnostic = Assert.Single(
+            document.RootElement.GetProperty("diagnostics").EnumerateArray(),
+            item => item.GetProperty("code").GetString() == expectedCode);
         Assert.Equal("ERROR", diagnostic.GetProperty("severity").GetString());
     }
 
