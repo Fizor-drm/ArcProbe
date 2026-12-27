@@ -63,7 +63,7 @@ public sealed class CfgBinInspectorTests
     public async Task InspectAsyncReportsStringOffsetThatDoesNotFollowNulBoundary()
     {
         var builder = new SyntheticT2bBuilder()
-            .AppendStringTableBytes("abcdefghijklmnop\0"u8.ToArray());
+            .AppendStringTableBytes("abcdefghijklmno\0"u8.ToArray());
         builder.AddEntry(
             descriptorBytes: [0x00],
             parameterCount: 1,
@@ -93,10 +93,28 @@ public sealed class CfgBinInspectorTests
     }
 
     [Fact]
+    public async Task InspectAsyncReportsReservedTypeDescriptor()
+    {
+        var builder = new SyntheticT2bBuilder();
+        var stringOffset = builder.AddString(new string('a', 15));
+        builder.AddEntry(
+            descriptorBytes: [0x03],
+            parameterCount: 1,
+            stringOffsets: [stringOffset]);
+
+        var diagnostics = await InspectAsync(builder.Build());
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("L5-T2B-TYPE-002", diagnostic.Code);
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+    }
+
+    [Fact]
     public async Task InspectAsyncAcceptsShiftJisStringLeadBytes()
     {
         var builder = new SyntheticT2bBuilder();
         var stringOffset = builder.AddRawString([0x82, 0xA0]);
+        builder.AppendStringTableBytes(new byte[13]);
         builder.AddEntry(
             descriptorBytes: [0x00],
             parameterCount: 1,
@@ -112,6 +130,7 @@ public sealed class CfgBinInspectorTests
     {
         var builder = new SyntheticT2bBuilder();
         var stringOffset = builder.AddRawString([0xFF]);
+        builder.AppendStringTableBytes(new byte[14]);
         builder.AddEntry(
             descriptorBytes: [0x00],
             parameterCount: 1,
@@ -180,6 +199,21 @@ public sealed class CfgBinInspectorTests
     }
 
     [Fact]
+    public async Task InspectAsyncReportsRdbnDescriptorCountMismatch()
+    {
+        var stringOffset = 0u;
+        var builder = CreateBaseBuilder(ref stringOffset);
+        builder.AddEntry(
+            descriptorBytes: [0x00],
+            parameterCount: 5);
+
+        var diagnostics = await InspectAsync(builder.WithMagic("RDBN").Build());
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("L5-RDBN-TYPE-001", diagnostic.Code);
+    }
+
+    [Fact]
     public void RdbnReaderParsesDeclaredFormat()
     {
         var stringOffset = 0u;
@@ -195,16 +229,85 @@ public sealed class CfgBinInspectorTests
     }
 
     [Fact]
-    public async Task InspectAsyncReturnsStructuralDiagnosticForHeaderBoundsOverflow()
+    public async Task InspectAsyncReportsOnlyRootStructuralErrorForInvalidEntryRange()
     {
         var stringOffset = 0u;
         var bytes = CreateBaseBuilder(ref stringOffset).Build();
         BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, 4), uint.MaxValue);
 
+        var document = new T2bReader().Parse(bytes);
+
+        Assert.True(document.ParseStatus.HasValidHeader);
+        Assert.False(document.ParseStatus.HasValidEntryRegion);
+        Assert.False(document.ParseStatus.HasValidLayout);
+        Assert.False(document.ParseStatus.EntriesParsed);
+
         var diagnostics = await InspectAsync(bytes);
 
         var diagnostic = Assert.Single(diagnostics);
         Assert.Equal("L5-T2B-STRUCT-001", diagnostic.Code);
+    }
+
+    [Fact]
+    public async Task InspectAsyncStopsDependentLintersWhenStringTableRangeIsInvalid()
+    {
+        var stringOffset = 0u;
+        var bytes = CreateBaseBuilder(ref stringOffset).Build();
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(24, 4), uint.MaxValue);
+
+        var document = new T2bReader().Parse(bytes);
+
+        Assert.True(document.ParseStatus.HasValidHeader);
+        Assert.False(document.ParseStatus.HasValidStringTable);
+        Assert.False(document.ParseStatus.HasValidLayout);
+        Assert.False(document.ParseStatus.EntriesParsed);
+        Assert.Empty(document.Entries);
+
+        var diagnostics = await InspectAsync(bytes);
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("L5-T2B-STRUCT-001", diagnostic.Code);
+        Assert.Equal(VirtualPath + "#0x00000014", diagnostic.Location);
+    }
+
+    [Fact]
+    public async Task InspectAsyncReturnsOnlyRootStructuralErrorForOneByteInput()
+    {
+        byte[] bytes = [0x54];
+
+        var document = new T2bReader().Parse(bytes);
+
+        Assert.False(document.ParseStatus.HasValidHeader);
+        Assert.False(document.ParseStatus.HasValidEntryRegion);
+        Assert.False(document.ParseStatus.HasValidStringTable);
+        Assert.False(document.ParseStatus.HasValidLayout);
+
+        var diagnostics = await InspectAsync(bytes);
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("L5-T2B-STRUCT-001", diagnostic.Code);
+        Assert.Equal(VirtualPath + "#0x00000000", diagnostic.Location);
+    }
+
+    [Fact]
+    public async Task InspectAsyncReportsNonalignedExclusiveStringTableEndWithAlignedFooter()
+    {
+        var stringOffset = 0u;
+        var bytes = CreateBaseBuilder(ref stringOffset)
+            .AppendStringTableBytes([0x00])
+            .Build();
+
+        var document = new T2bReader().Parse(bytes);
+
+        Assert.True(document.ParseStatus.HasValidStringTable);
+        Assert.Equal(0, document.FooterOffset % 16);
+        Assert.NotEqual(0, (document.StringTableOffset + document.StringTableLength) % 16);
+
+        var diagnostics = await InspectAsync(bytes);
+
+        var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("L5-T2B-ALIGN-001", diagnostic.Code);
+        Assert.Contains("string table end", diagnostic.Actual, StringComparison.Ordinal);
     }
 
     [Fact]

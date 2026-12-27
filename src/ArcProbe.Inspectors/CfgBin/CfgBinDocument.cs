@@ -24,6 +24,32 @@ public sealed record CfgBinPaddingRegion(
     int Offset,
     ReadOnlyMemory<byte> Bytes);
 
+public sealed record CfgBinParseStatus(
+    bool HasValidHeader,
+    bool HasValidEntryRegion,
+    bool HasValidStringTable,
+    bool HasValidFooterRange,
+    bool HasValidLayout,
+    bool EntriesParsed)
+{
+    public static CfgBinParseStatus Invalid { get; } = new(
+        HasValidHeader: false,
+        HasValidEntryRegion: false,
+        HasValidStringTable: false,
+        HasValidFooterRange: false,
+        HasValidLayout: false,
+        EntriesParsed: false);
+
+    public bool CanLintLayout =>
+        HasValidHeader &&
+        HasValidEntryRegion &&
+        HasValidStringTable &&
+        HasValidFooterRange &&
+        HasValidLayout;
+
+    public bool CanLintEntries => CanLintLayout && EntriesParsed;
+}
+
 public sealed record CfgBinEntry
 {
     public CfgBinEntry(
@@ -104,12 +130,14 @@ public sealed class CfgBinDocument
         int stringTableOffset,
         int stringTableLength,
         int footerOffset,
+        CfgBinParseStatus parseStatus,
         IReadOnlyList<CfgBinEntry> entries,
         IReadOnlyList<CfgBinPaddingRegion> paddingRegions,
         IReadOnlyList<CfgBinUnknownRegion> unknownRegions,
         IReadOnlyList<CfgBinStructuralIssue> structuralIssues)
     {
         ArgumentNullException.ThrowIfNull(originalBytes);
+        ArgumentNullException.ThrowIfNull(parseStatus);
         ArgumentNullException.ThrowIfNull(entries);
         ArgumentNullException.ThrowIfNull(paddingRegions);
         ArgumentNullException.ThrowIfNull(unknownRegions);
@@ -125,6 +153,7 @@ public sealed class CfgBinDocument
         StringTableLength = stringTableLength;
         FooterOffset = footerOffset;
         FooterLength = 0;
+        ParseStatus = parseStatus;
         Entries = Array.AsReadOnly(entries.ToArray());
         PaddingRegions = Array.AsReadOnly(paddingRegions.ToArray());
         UnknownRegions = Array.AsReadOnly(unknownRegions.ToArray());
@@ -150,6 +179,8 @@ public sealed class CfgBinDocument
     public int FooterOffset { get; }
 
     public int FooterLength { get; internal set; }
+
+    public CfgBinParseStatus ParseStatus { get; }
 
     public IReadOnlyList<CfgBinEntry> Entries { get; }
 

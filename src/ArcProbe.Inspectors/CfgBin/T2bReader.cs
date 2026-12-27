@@ -57,25 +57,6 @@ internal static class CfgBinReaderCore
         var actualFormat = ReadMagic(bytes);
         var issuePrefix = CfgBinDiagnosticFormatting.Prefix(actualFormat == CfgBinFormat.Unknown ? expectedFormat : actualFormat);
 
-        if (actualFormat == CfgBinFormat.Unknown)
-        {
-            issues.Add(new CfgBinStructuralIssue(
-                issuePrefix + "-STRUCT-001",
-                0,
-                $"header magic {ExpectedMagic(expectedFormat)}",
-                DescribeMagic(bytes),
-                "Write a complete T2B or RDBN header before running lint checks."));
-        }
-        else if (actualFormat != expectedFormat)
-        {
-            issues.Add(new CfgBinStructuralIssue(
-                issuePrefix + "-STRUCT-001",
-                0,
-                $"header magic {ExpectedMagic(expectedFormat)}",
-                $"header magic {ExpectedMagic(actualFormat)}",
-                "Open the file with the reader that matches its CfgBin magic."));
-        }
-
         if (bytes.Length < HeaderLength)
         {
             issues.Add(new CfgBinStructuralIssue(
@@ -94,10 +75,30 @@ internal static class CfgBinReaderCore
                 0,
                 0,
                 0,
+                CfgBinParseStatus.Invalid,
                 entries,
                 paddingRegions,
                 unknownRegions,
                 issues);
+        }
+
+        if (actualFormat == CfgBinFormat.Unknown)
+        {
+            issues.Add(new CfgBinStructuralIssue(
+                issuePrefix + "-STRUCT-001",
+                0,
+                $"header magic {ExpectedMagic(expectedFormat)}",
+                DescribeMagic(bytes),
+                "Write a complete T2B or RDBN header before running lint checks."));
+        }
+        else if (actualFormat != expectedFormat)
+        {
+            issues.Add(new CfgBinStructuralIssue(
+                issuePrefix + "-STRUCT-001",
+                0,
+                $"header magic {ExpectedMagic(expectedFormat)}",
+                $"header magic {ExpectedMagic(actualFormat)}",
+                "Open the file with the reader that matches its CfgBin magic."));
         }
 
         var header = bytes.AsSpan(0, HeaderLength);
@@ -142,6 +143,9 @@ internal static class CfgBinReaderCore
         var stringOffset = ToOffset(declaredStringOffset, bytes.Length);
         var stringLength = ToLength(declaredStringLength, bytes.Length);
         var footerOffset = ToOffset(declaredFooterOffset, bytes.Length);
+        var headerIsValid = actualFormat == expectedFormat &&
+            declaredHeaderLength >= HeaderLength &&
+            declaredHeaderLength <= bytes.Length;
 
         if (declaredEntryOffset < headerLength)
         {
@@ -180,10 +184,15 @@ internal static class CfgBinReaderCore
             FooterLength,
             28,
             minimumLength: FooterLength);
+        entryRangeValid = headerIsValid && entryRangeValid && declaredEntryOffset >= headerLength;
+        stringRangeValid = headerIsValid && stringRangeValid;
+        footerRangeValid = headerIsValid && footerRangeValid;
 
-        if (entryRangeValid &&
-            stringRangeValid &&
-            (ulong)declaredEntryOffset + declaredEntryLength != declaredStringOffset)
+        var entryAndStringRangesValid = entryRangeValid && stringRangeValid;
+        var entryAndStringContiguous = entryAndStringRangesValid &&
+            (ulong)declaredEntryOffset + declaredEntryLength == declaredStringOffset;
+        if (entryAndStringRangesValid &&
+            !entryAndStringContiguous)
         {
             issues.Add(new CfgBinStructuralIssue(
                 issuePrefix + "-STRUCT-001",
@@ -193,9 +202,11 @@ internal static class CfgBinReaderCore
                 "Keep the string table contiguous with the entry region; represent entry alignment with padding bytes."));
         }
 
-        if (stringRangeValid &&
-            footerRangeValid &&
-            (ulong)declaredStringOffset + declaredStringLength > declaredFooterOffset)
+        var stringAndFooterRangesValid = stringRangeValid && footerRangeValid;
+        var stringBeforeFooter = stringAndFooterRangesValid &&
+            (ulong)declaredStringOffset + declaredStringLength <= declaredFooterOffset;
+        if (stringAndFooterRangesValid &&
+            !stringBeforeFooter)
         {
             issues.Add(new CfgBinStructuralIssue(
                 issuePrefix + "-STRUCT-001",
@@ -205,10 +216,17 @@ internal static class CfgBinReaderCore
                 "Move the footer after the string table and its alignment padding."));
         }
 
+        var layoutIsValid = headerIsValid &&
+            entryRangeValid &&
+            stringRangeValid &&
+            footerRangeValid &&
+            entryAndStringContiguous &&
+            stringBeforeFooter;
+        var entriesParsed = false;
         var entryRegionEnd = (long)entryOffset + entryLength;
-        if (entryRegionEnd <= bytes.Length && stringOffset == entryRegionEnd)
+        if (layoutIsValid)
         {
-            ParseEntries(
+            entriesParsed = ParseEntries(
                 bytes,
                 issuePrefix,
                 declaredEntryCount,
@@ -221,7 +239,7 @@ internal static class CfgBinReaderCore
         }
 
         var stringEnd = (long)stringOffset + stringLength;
-        if (stringEnd >= 0 && stringEnd <= footerOffset && footerOffset <= bytes.Length)
+        if (layoutIsValid)
         {
             var paddingLength = footerOffset - (int)stringEnd;
             if (paddingLength > 0)
@@ -233,7 +251,18 @@ internal static class CfgBinReaderCore
             }
         }
 
-        ValidateFooter(bytes, issuePrefix, actualFormat, footerOffset, issues);
+        if (footerRangeValid)
+        {
+            ValidateFooter(bytes, issuePrefix, actualFormat, footerOffset, issues);
+        }
+
+        var parseStatus = new CfgBinParseStatus(
+            headerIsValid,
+            entryRangeValid,
+            stringRangeValid,
+            footerRangeValid,
+            layoutIsValid,
+            entriesParsed);
 
         return CreateDocument(
             bytes,
@@ -245,13 +274,14 @@ internal static class CfgBinReaderCore
             stringOffset,
             stringLength,
             footerOffset,
+            parseStatus,
             entries,
             paddingRegions,
             unknownRegions,
             issues);
     }
 
-    private static void ParseEntries(
+    private static bool ParseEntries(
         byte[] bytes,
         string issuePrefix,
         uint declaredEntryCount,
@@ -273,7 +303,7 @@ internal static class CfgBinReaderCore
                     "complete 16-byte entry header",
                     "truncated entry",
                     "Restore the declared entry or reduce the entry count."));
-                return;
+                return false;
             }
 
             var span = bytes.AsSpan(position, entryRegionEnd - position);
@@ -286,7 +316,7 @@ internal static class CfgBinReaderCore
                     $"record length between {EntryFixedLength} and {span.Length}",
                     $"record length {FormatUInt32(recordLength)}",
                     "Restore the entry record length and bounds."));
-                return;
+                return false;
             }
 
             var record = span[..checked((int)recordLength)];
@@ -310,7 +340,7 @@ internal static class CfgBinReaderCore
                     $"record length >= {requiredLength}",
                     $"record length {record.Length}",
                     "Restore the complete descriptor, child, and string-reference arrays."));
-                return;
+                return false;
             }
 
             var descriptorBytes = record.Slice(EntryFixedLength, descriptorCount).ToArray();
@@ -364,6 +394,8 @@ internal static class CfgBinReaderCore
                 position,
                 bytes.AsMemory(position, entryRegionEnd - position)));
         }
+
+        return true;
     }
 
     private static void ValidateFooter(
@@ -486,6 +518,7 @@ internal static class CfgBinReaderCore
         int stringOffset,
         int stringLength,
         int footerOffset,
+        CfgBinParseStatus parseStatus,
         List<CfgBinEntry> entries,
         List<CfgBinPaddingRegion> paddingRegions,
         List<CfgBinUnknownRegion> unknownRegions,
@@ -501,6 +534,7 @@ internal static class CfgBinReaderCore
             stringOffset,
             stringLength,
             footerOffset,
+            parseStatus,
             entries,
             paddingRegions,
             unknownRegions,

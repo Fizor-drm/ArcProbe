@@ -18,6 +18,7 @@ public static class AlignmentLinter
             ("entry region start", document.EntryRegionOffset),
             ("entry region end", checked(document.EntryRegionOffset + document.EntryRegionLength)),
             ("string table start", document.StringTableOffset),
+            ("string table end", checked(document.StringTableOffset + document.StringTableLength)),
             ("footer start", document.FooterOffset),
             ("file length", document.OriginalBytes.Length),
         };
@@ -39,7 +40,7 @@ public static class AlignmentLinter
             CfgBinDiagnosticFormatting.Prefix(document.Format) + "-ALIGN-001",
             DiagnosticSeverity.Error,
             CfgBinDiagnosticFormatting.Location(virtualPath, anchor),
-            "all CfgBin section starts, the footer start, and file length aligned to 16-byte boundaries",
+            "all CfgBin section starts and ends, the footer start, and file length aligned to 16-byte boundaries",
             actual,
             "Pad the affected region with 0xFF bytes to the next 16-byte boundary before writing the footer.");
         return [diagnostic];

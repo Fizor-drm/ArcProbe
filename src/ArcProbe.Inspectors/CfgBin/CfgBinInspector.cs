@@ -39,14 +39,22 @@ public sealed class CfgBinInspector : IInspector
                 issue.RemediationHint));
         }
 
-        diagnostics.AddRange(AlignmentLinter.Lint(document, context.VirtualPath));
-        diagnostics.AddRange(AlignmentLinter.LintPadding(document, context.VirtualPath));
-        diagnostics.AddRange(TypeDescriptorValidator.Validate(document, context.VirtualPath));
-        diagnostics.AddRange(StringTableValidator.Validate(document, context.VirtualPath));
-        diagnostics.AddRange(BattleCommandRelationshipChecker.Check(
-            document,
-            _relationshipRules,
-            context.VirtualPath));
+        if (document.ParseStatus.CanLintLayout)
+        {
+            diagnostics.AddRange(AlignmentLinter.Lint(document, context.VirtualPath));
+            diagnostics.AddRange(AlignmentLinter.LintPadding(document, context.VirtualPath));
+        }
+
+        if (document.ParseStatus.CanLintEntries)
+        {
+            diagnostics.AddRange(TypeDescriptorValidator.Validate(document, context.VirtualPath));
+            diagnostics.AddRange(StringTableValidator.Validate(document, context.VirtualPath));
+            diagnostics.AddRange(BattleCommandRelationshipChecker.Check(
+                document,
+                _relationshipRules,
+                context.VirtualPath));
+        }
+
         return Array.AsReadOnly(diagnostics.ToArray());
     }
 
