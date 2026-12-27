@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Text.Json;
 using ArcProbe.Adapters.Ghidra;
 using ArcProbe.Adapters.Processes;
@@ -321,6 +322,63 @@ public sealed class AnalysisCacheStoreTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task GetAndPut_RejectHardLinkedCacheEntryWithoutChangingTarget()
+    {
+        var cacheDirectory = Path.Combine(_directory, "cache");
+        var targetDirectory = Path.Combine(_directory, "target");
+        Directory.CreateDirectory(cacheDirectory);
+        Directory.CreateDirectory(targetDirectory);
+        var targetPath = Path.Combine(targetDirectory, "marker.txt");
+        const string marker = "target-marker-unchanged";
+        await File.WriteAllTextAsync(targetPath, marker);
+        var targetWriteTime = File.GetLastWriteTimeUtc(targetPath);
+        var key = CreateKey();
+        var entryPath = Path.Combine(cacheDirectory, key.CacheFileName);
+        Assert.True(
+            TryCreateHardLink(entryPath, targetPath),
+            "The filesystem must support hard links for this safety regression.");
+
+        var store = new AnalysisCacheStore(cacheDirectory);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetAsync(key));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => store.PutAsync(key, CreateResult()));
+
+        Assert.Equal(marker, await File.ReadAllTextAsync(targetPath));
+        Assert.Equal(marker, await File.ReadAllTextAsync(entryPath));
+        Assert.Equal(targetWriteTime, File.GetLastWriteTimeUtc(targetPath));
+        Assert.Empty(Directory.GetFiles(cacheDirectory, "*.tmp", SearchOption.TopDirectoryOnly));
+    }
+
+    [Fact]
+    public async Task GetAndPut_RejectReparsePointCacheEntryWithoutChangingTarget()
+    {
+        var cacheDirectory = Path.Combine(_directory, "cache");
+        var targetDirectory = Path.Combine(_directory, "target");
+        Directory.CreateDirectory(cacheDirectory);
+        Directory.CreateDirectory(targetDirectory);
+        var targetPath = Path.Combine(targetDirectory, "marker.txt");
+        const string marker = "target-marker-unchanged";
+        await File.WriteAllTextAsync(targetPath, marker);
+        var targetWriteTime = File.GetLastWriteTimeUtc(targetPath);
+        var key = CreateKey();
+        var entryPath = Path.Combine(cacheDirectory, key.CacheFileName);
+        Assert.True(
+            TryCreateEntryReparsePoint(entryPath, targetPath, targetDirectory),
+            "The filesystem must support a file symbolic link or directory junction for this safety regression.");
+
+        var store = new AnalysisCacheStore(cacheDirectory);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => store.GetAsync(key));
+        await Assert.ThrowsAsync<InvalidOperationException>(
+            () => store.PutAsync(key, CreateResult()));
+
+        Assert.Equal(marker, await File.ReadAllTextAsync(targetPath));
+        Assert.Equal(targetWriteTime, File.GetLastWriteTimeUtc(targetPath));
+        Assert.Empty(Directory.GetFiles(cacheDirectory, "*.tmp", SearchOption.TopDirectoryOnly));
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory))
@@ -351,6 +409,50 @@ public sealed class AnalysisCacheStoreTests : IDisposable
 
     private static ProcessResult CreateSuccess(string output) =>
         new(0, output, string.Empty, TimeSpan.FromMilliseconds(10), timedOut: false);
+
+    private static bool TryCreateHardLink(string linkPath, string targetPath)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return CreateHardLinkW(linkPath, targetPath, IntPtr.Zero);
+        }
+
+        if (OperatingSystem.IsLinux() || OperatingSystem.IsMacOS())
+        {
+            return Link(targetPath, linkPath) == 0;
+        }
+
+        return false;
+    }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateHardLinkW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CreateHardLinkW(
+        [MarshalAs(UnmanagedType.LPWStr)] string fileName,
+        [MarshalAs(UnmanagedType.LPWStr)] string existingFileName,
+        IntPtr securityAttributes);
+
+    [DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int Link(
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string oldPath,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string newPath);
+
+    private static bool TryCreateEntryReparsePoint(
+        string entryPath,
+        string targetFile,
+        string targetDirectory)
+    {
+        try
+        {
+            File.CreateSymbolicLink(entryPath, targetFile);
+            return true;
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            return TryCreateDirectoryLink(entryPath, targetDirectory);
+        }
+    }
 
     private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
     {

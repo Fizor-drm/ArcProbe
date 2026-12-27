@@ -49,9 +49,9 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
     {
         ArgumentNullException.ThrowIfNull(key);
         cancellationToken.ThrowIfCancellationRequested();
-        GhidraCachePathPolicy.ValidateCacheRoot(_cacheDirectory);
 
         var cachePath = GetCachePath(key);
+        GhidraCachePathPolicy.ValidateCacheEntry(_cacheDirectory, cachePath);
         byte[] bytes;
         try
         {
@@ -108,7 +108,8 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
                 nameof(result));
         }
 
-        GhidraCachePathPolicy.ValidateCacheRoot(_cacheDirectory);
+        var targetPath = GetCachePath(key);
+        GhidraCachePathPolicy.ValidateCacheEntry(_cacheDirectory, targetPath);
         var bytes = SerializeEntry(key, result);
         cancellationToken.ThrowIfCancellationRequested();
         if (bytes.Length > MaximumEntryBytes)
@@ -119,7 +120,6 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
 
         Directory.CreateDirectory(_cacheDirectory);
         cancellationToken.ThrowIfCancellationRequested();
-        var targetPath = GetCachePath(key);
         var temporaryPath = Path.Combine(
             _cacheDirectory,
             $".{Path.GetFileName(targetPath)}.{Guid.NewGuid():N}.tmp");
@@ -141,6 +141,8 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
                 stream.Flush(flushToDisk: true);
             }
 
+            cancellationToken.ThrowIfCancellationRequested();
+            GhidraCachePathPolicy.ValidateCacheEntry(_cacheDirectory, targetPath);
             cancellationToken.ThrowIfCancellationRequested();
             File.Move(temporaryPath, targetPath, overwrite: true);
             cancellationToken.ThrowIfCancellationRequested();
