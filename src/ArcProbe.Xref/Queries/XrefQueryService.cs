@@ -1,5 +1,6 @@
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Xref.Indexing;
+using ArcProbe.Xref.Model;
 using ArcProbe.Xref.Storage;
 
 namespace ArcProbe.Xref.Queries;
@@ -115,7 +116,7 @@ public sealed class XrefQueryService : IXrefQuery
             return edges.Where(edge =>
                 IsIncident(edge, root) &&
                 (includeNativeTables ||
-                 !string.Equals(edge.RelationKey, "lookuptable", StringComparison.Ordinal)));
+                 !string.Equals(edge.RelationKey, XrefRelations.LookupTableKey, StringComparison.Ordinal)));
         }
 
         var visited = new HashSet<string>(StringComparer.Ordinal) { root.IdentityKey };
@@ -128,7 +129,7 @@ public sealed class XrefQueryService : IXrefQuery
             {
                 if (!relationFilter.Contains(edge.RelationKey) ||
                     (!includeNativeTables &&
-                     string.Equals(edge.RelationKey, "lookuptable", StringComparison.Ordinal)) ||
+                     string.Equals(edge.RelationKey, XrefRelations.LookupTableKey, StringComparison.Ordinal)) ||
                     !IsIncident(edge, current))
                 {
                     continue;

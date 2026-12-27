@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace ArcProbe.Domain.Xref;
 
 public sealed record XqCallReference
@@ -7,20 +9,41 @@ public sealed record XqCallReference
         string caller,
         string callee,
         int? sourceLine = null)
+        : this(scriptUri, caller, callerName: null, callee, calleeName: null, sourceLine)
+    {
+    }
+
+    public XqCallReference(
+        string scriptUri,
+        string callerSubId,
+        string? callerName,
+        string calleeSubId,
+        string? calleeName,
+        int? sourceLine = null)
     {
         if (string.IsNullOrWhiteSpace(scriptUri))
         {
             throw new ArgumentException("A script URI is required.", nameof(scriptUri));
         }
 
-        if (string.IsNullOrWhiteSpace(caller))
+        if (string.IsNullOrWhiteSpace(callerSubId))
         {
-            throw new ArgumentException("A caller name is required.", nameof(caller));
+            throw new ArgumentException("A caller sub ID is required.", nameof(callerSubId));
         }
 
-        if (string.IsNullOrWhiteSpace(callee))
+        if (callerName is not null && string.IsNullOrWhiteSpace(callerName))
         {
-            throw new ArgumentException("A callee name is required.", nameof(callee));
+            throw new ArgumentException("A caller name cannot be empty.", nameof(callerName));
+        }
+
+        if (string.IsNullOrWhiteSpace(calleeSubId))
+        {
+            throw new ArgumentException("A callee sub ID is required.", nameof(calleeSubId));
+        }
+
+        if (calleeName is not null && string.IsNullOrWhiteSpace(calleeName))
+        {
+            throw new ArgumentException("A callee name cannot be empty.", nameof(calleeName));
         }
 
         if (sourceLine <= 0)
@@ -31,16 +54,30 @@ public sealed record XqCallReference
         }
 
         ScriptUri = scriptUri;
-        Caller = caller;
-        Callee = callee;
+        CallerSubId = callerSubId;
+        CallerName = callerName;
+        CalleeSubId = calleeSubId;
+        CalleeName = calleeName;
         SourceLine = sourceLine;
     }
 
     public string ScriptUri { get; }
 
-    public string Caller { get; }
+    [JsonIgnore]
+    public string CallerSubId { get; }
 
-    public string Callee { get; }
+    [JsonIgnore]
+    public string? CallerName { get; }
+
+    [JsonIgnore]
+    public string CalleeSubId { get; }
+
+    [JsonIgnore]
+    public string? CalleeName { get; }
+
+    public string Caller => CallerName ?? CallerSubId;
+
+    public string Callee => CalleeName ?? CalleeSubId;
 
     public int? SourceLine { get; }
 }
