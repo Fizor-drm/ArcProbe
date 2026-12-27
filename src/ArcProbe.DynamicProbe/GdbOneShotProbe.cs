@@ -440,11 +440,14 @@ public sealed class GdbOneShotProbe : IDynamicProbe
 
     private void AppendCleanupDiagnostics(List<Diagnostic> diagnostics)
     {
+        var cleanupSeverity = _adapter.DetachedCleanly && _adapter.TerminationFailure is null
+            ? DiagnosticSeverity.Warning
+            : DiagnosticSeverity.Error;
         foreach (var cleanupDiagnostic in _adapter.GetCleanupDiagnostics())
         {
             diagnostics.Add(CreateDiagnostic(
                 "GDB_CLEANUP_DIAGNOSTIC",
-                _adapter.DetachedCleanly ? DiagnosticSeverity.Warning : DiagnosticSeverity.Error,
+                cleanupSeverity,
                 "GDB/MI cleanup",
                 "Breakpoint deletion, target detach, and process termination",
                 cleanupDiagnostic,

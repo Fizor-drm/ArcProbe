@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
 using System.Text;
 using System.Threading.Channels;
 using ArcProbe.Adapters.Processes;
@@ -91,6 +92,8 @@ public sealed class GdbMiAdapter : IAsyncDisposable
     public bool CleanupCompleted { get; private set; }
 
     public bool DetachedCleanly { get; private set; }
+
+    public Exception? TerminationFailure { get; private set; }
 
     public string StandardError
     {
@@ -341,6 +344,7 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             return;
         }
 
+        Exception? terminationFailure = null;
         try
         {
             _ = await TryCleanupCommandAsync(GdbMiCommand.BreakDelete());
@@ -356,6 +360,8 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             }
             catch (Exception exception)
             {
+                TerminationFailure = exception;
+                terminationFailure = exception;
                 RecordCleanupDiagnostic(
                     $"Process termination failed: {exception.GetType().Name}: {exception.Message}");
             }
@@ -363,6 +369,11 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             {
                 CleanupCompleted = true;
             }
+        }
+
+        if (terminationFailure is not null)
+        {
+            ExceptionDispatchInfo.Capture(terminationFailure).Throw();
         }
     }
 

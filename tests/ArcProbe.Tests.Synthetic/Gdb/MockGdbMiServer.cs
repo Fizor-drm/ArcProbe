@@ -16,7 +16,8 @@ public enum MockGdbMiScenario
 public sealed record MockGdbMiServerOptions(
     MockGdbMiScenario Scenario,
     bool AcknowledgeDetach = true,
-    bool FailTargetSelection = false);
+    bool FailTargetSelection = false,
+    bool FailProcessTermination = false);
 
 public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisposable
 {
@@ -38,6 +39,8 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
     public ProcessSpec? ProcessSpecification { get; private set; }
 
     public bool ProcessTerminationRequested => _session?.TerminationRequested == true;
+
+    public bool ProcessTerminationFailed => _session?.TerminationFailed == true;
 
     public bool DetachRequested { get; private set; }
 
@@ -77,7 +80,10 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
         }
 
         ProcessSpecification = specification;
-        var session = new MockProcessSession(() => RecordLifecycle("process-terminated"));
+        var session = new MockProcessSession(
+            _options.FailProcessTermination,
+            succeeded => RecordLifecycle(
+                succeeded ? "process-terminated" : "process-termination-failed"));
         _session = session;
         _serverTask = RunAsync(session, _shutdownSource.Token);
         return Task.FromResult<IExternalProcessSession>(session);
@@ -350,15 +356,18 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
 
     private sealed class MockProcessSession : IExternalProcessSession
     {
-        private readonly Action _onTermination;
+        private readonly bool _failTermination;
+        private readonly Action<bool> _onTermination;
         private readonly Channel<byte[]> _adapterToServer = Channel.CreateUnbounded<byte[]>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         private readonly Channel<byte[]> _serverToAdapter = Channel.CreateUnbounded<byte[]>(
             new UnboundedChannelOptions { SingleReader = true, SingleWriter = true });
         private int _terminationRequested;
+        private int _terminationFailed;
 
-        public MockProcessSession(Action onTermination)
+        public MockProcessSession(bool failTermination, Action<bool> onTermination)
         {
+            _failTermination = failTermination;
             _onTermination = onTermination;
             StandardInput = new ChannelWriteStream(_adapterToServer.Writer);
             StandardOutput = new ChannelReadStream(_serverToAdapter.Reader);
@@ -379,13 +388,22 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
 
         public bool TerminationRequested => Volatile.Read(ref _terminationRequested) != 0;
 
+        public bool TerminationFailed => Volatile.Read(ref _terminationFailed) != 0;
+
         public Task TerminateAsync()
         {
             if (Interlocked.Exchange(ref _terminationRequested, 1) == 0)
             {
+                if (_failTermination)
+                {
+                    Volatile.Write(ref _terminationFailed, 1);
+                    _onTermination(false);
+                    return Task.FromException(new IOException("synthetic process termination failure"));
+                }
+
                 _adapterToServer.Writer.TryComplete();
                 _serverToAdapter.Writer.TryComplete();
-                _onTermination();
+                _onTermination(true);
             }
 
             return Task.CompletedTask;

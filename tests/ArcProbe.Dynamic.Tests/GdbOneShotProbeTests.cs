@@ -134,6 +134,31 @@ public sealed class GdbOneShotProbeTests
     }
 
     [Fact]
+    public async Task CaptureAsync_ProcessTerminationFailureAfterDetach_BlocksSuccessfulResult()
+    {
+        await using var server = new MockGdbMiServer(
+            new MockGdbMiServerOptions(
+                MockGdbMiScenario.NormalHit,
+                FailProcessTermination: true));
+        var (adapter, probe) = CreateAdapterAndProbe(server);
+
+        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => probe.CaptureAsync(CreateSpec(), CancellationToken.None));
+
+        Assert.Contains("GDB cleanup failed", exception.Message, StringComparison.Ordinal);
+        Assert.True(adapter.DetachedCleanly);
+        Assert.True(adapter.CleanupCompleted);
+        Assert.Contains(
+            adapter.GetCleanupDiagnostics(),
+            diagnostic => diagnostic.Contains("Process termination failed", StringComparison.Ordinal));
+        Assert.True(server.ProcessTerminationFailed);
+        AssertCleanupLifecycle(
+            server,
+            expectedDetachedCleanly: true,
+            expectedTerminationEvent: "process-termination-failed");
+    }
+
+    [Fact]
     public async Task CaptureAsync_PartiallyEstablishedSession_CleansUpAndTerminatesProcess()
     {
         await using var server = new MockGdbMiServer(
@@ -175,7 +200,8 @@ public sealed class GdbOneShotProbeTests
 
     private static void AssertCleanupLifecycle(
         MockGdbMiServer server,
-        bool expectedDetachedCleanly)
+        bool expectedDetachedCleanly,
+        string expectedTerminationEvent = "process-terminated")
     {
         var lifecycle = server.Lifecycle;
         var breakDeleteIndex = lifecycle.ToList().FindIndex(
@@ -184,7 +210,7 @@ public sealed class GdbOneShotProbeTests
         var detachIndex = lifecycle.ToList().FindIndex(
             entry => entry.StartsWith("command:", StringComparison.Ordinal) &&
                      entry.EndsWith("-target-detach", StringComparison.Ordinal));
-        var terminationIndex = lifecycle.ToList().IndexOf("process-terminated");
+        var terminationIndex = lifecycle.ToList().IndexOf(expectedTerminationEvent);
 
         Assert.True(breakDeleteIndex >= 0, "The cleanup did not send -break-delete.");
         Assert.True(detachIndex > breakDeleteIndex, "-target-detach did not follow -break-delete.");
