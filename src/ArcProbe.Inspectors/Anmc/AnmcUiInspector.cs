@@ -12,6 +12,7 @@ public sealed class AnmcUiInspector
     public const string OutOfStreamReferenceCode = AnmcLayout.OutOfStreamReferenceCode;
     public const string DirectoryStructureCode = AnmcLayout.DirectoryStructureCode;
     public const string StreamLengthCode = AnmcLayout.StreamLengthCode;
+    public const uint MaximumStreamLength = AnmcLayout.MaximumStreamLength;
 
     public Task<AnmcInspectionResult> InspectAsync(
         Stream source,

@@ -16,6 +16,7 @@ public sealed class AnmcLayout
     public const int MaximumChunkCount = 65_536;
     public const int MaximumTextureCount = 65_536;
     public const int MaximumLayoutEntryCount = 65_536;
+    public const uint MaximumStreamLength = 64u * 1024u * 1024u;
     public const string DefaultVirtualUri = "anmc://stream";
     public const string OutOfStreamReferenceCode = "L5-ANMC-REF-001";
     public const string DirectoryStructureCode = "L5-ANMC-DIR-001";
@@ -86,9 +87,23 @@ public sealed class AnmcLayout
                 $"The ANMC header requires {HeaderLength} bytes.");
         }
         var (sourceWidth, sourceHeight, declaredLength, chunkCount) = ParseHeader(header);
+        if (declaredLength > MaximumStreamLength)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new AnmcLayout(
+                layoutUri,
+                sourceWidth,
+                sourceHeight,
+                [],
+                [],
+                [],
+                [UnsupportedStreamLengthDiagnostic(layoutUri, declaredLength)]);
+        }
+
         var directoryEnd = checked((ulong)HeaderLength + ((ulong)chunkCount * DirectoryEntryLength));
         if (directoryEnd > declaredLength)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             return new AnmcLayout(
                 layoutUri,
                 sourceWidth,
@@ -203,6 +218,7 @@ public sealed class AnmcLayout
             }
             catch (AnmcChunkTruncatedException)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 diagnostics.Add(TruncatedReferenceDiagnostic(
                     layoutUri,
                     reference.DirectoryOffset,
@@ -223,6 +239,7 @@ public sealed class AnmcLayout
                 cancellationToken);
             if (actualLength < declaredLength)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 diagnostics.Add(StreamLengthDiagnostic(layoutUri, declaredLength, actualLength));
             }
         }
@@ -316,6 +333,7 @@ public sealed class AnmcLayout
             bytesRead += checked((ulong)filled);
             if (filled != entry.Length)
             {
+                cancellationToken.ThrowIfCancellationRequested();
                 return new DirectoryReadResult(
                     [],
                     DirectoryTruncatedDiagnostic(
@@ -431,13 +449,13 @@ public sealed class AnmcLayout
         {
             cancellationToken.ThrowIfCancellationRequested();
             var read = await source.ReadAsync(destination[offset..], cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (read == 0)
             {
                 throw new AnmcChunkTruncatedException();
             }
 
             offset += read;
-            cancellationToken.ThrowIfCancellationRequested();
         }
     }
 
@@ -451,13 +469,13 @@ public sealed class AnmcLayout
         {
             cancellationToken.ThrowIfCancellationRequested();
             var read = await source.ReadAsync(destination[offset..], cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (read == 0)
             {
                 break;
             }
 
             offset += read;
-            cancellationToken.ThrowIfCancellationRequested();
         }
 
         return offset;
@@ -476,13 +494,13 @@ public sealed class AnmcLayout
             cancellationToken.ThrowIfCancellationRequested();
             var bytesToRead = checked((int)Math.Min((ulong)buffer.Length, declaredLength - length));
             var read = await source.ReadAsync(buffer.AsMemory(0, bytesToRead), cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             if (read == 0)
             {
                 break;
             }
 
             length += checked((ulong)read);
-            cancellationToken.ThrowIfCancellationRequested();
         }
 
         return length;
@@ -617,6 +635,18 @@ public sealed class AnmcLayout
             FormattableString.Invariant($"ANMC stream length 0x{declaredLength:X8}"),
             FormattableString.Invariant($"stream ended after 0x{actualLength:X8} bytes"),
             "Restore the bytes required to reach the declared ANMC stream length or correct the length field.");
+
+    private static Diagnostic UnsupportedStreamLengthDiagnostic(
+        string layoutUri,
+        uint declaredLength) =>
+        new(
+            StreamLengthCode,
+            DiagnosticSeverity.Error,
+            DiagnosticLocation(layoutUri, 16),
+            FormattableString.Invariant($"ANMC stream length at most 0x{MaximumStreamLength:X8}"),
+            FormattableString.Invariant(
+                $"declared ANMC stream length 0x{declaredLength:X8} exceeds the supported maximum"),
+            "Reduce the declared ANMC stream length to the supported maximum or restore a valid layout.");
 
     private static string DiagnosticLocation(string layoutUri, uint directoryOffset) =>
         FormattableString.Invariant($"{layoutUri}#0x{directoryOffset:X8}");

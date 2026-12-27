@@ -239,6 +239,33 @@ public sealed class AnmcUiInspectorTests : IDisposable
     }
 
     [Fact]
+    public async Task InspectAsyncRejectsOversizedDeclaredStreamBeforeTraversal()
+    {
+        var bytes = new SyntheticAnmcBuilder()
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 1, 2, 3)
+            .Build();
+        var declaredLength = AnmcUiInspector.MaximumStreamLength + 1;
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, sizeof(uint)), declaredLength);
+        var registry = await LoadRegistryAsync();
+        using var stream = new ObservingReadOnlyStream(bytes, maxBytesPerRead: 37);
+
+        var result = await new AnmcUiInspector().InspectAsync(stream, registry, CancellationToken.None);
+
+        Assert.Empty(result.References);
+        Assert.Equal(
+            new Diagnostic(
+                "L5-ANMC-LEN-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000010",
+                "ANMC stream length at most 0x04000000",
+                "declared ANMC stream length 0x04000001 exceeds the supported maximum",
+                "Reduce the declared ANMC stream length to the supported maximum or restore a valid layout."),
+            Assert.Single(result.Diagnostics));
+        Assert.Equal(SyntheticAnmcBuilder.HeaderLength, stream.TotalBytesRead);
+        Assert.True(stream.LargestRequestedRead <= 4096);
+    }
+
+    [Fact]
     public async Task InspectAsyncReadsOnlyInBoundedReadOnlyNonSeekableRequests()
     {
         var bytes = new SyntheticAnmcBuilder()
@@ -316,6 +343,68 @@ public sealed class AnmcUiInspectorTests : IDisposable
 
         Assert.Equal(bytes.Length, stream.TotalBytesRead);
         Assert.True(stream.LargestRequestedRead <= 4096);
+    }
+
+    [Fact]
+    public async Task InspectAsyncKeepsCancellationObservableWhenTailReadHitsEof()
+    {
+        var bytes = new SyntheticAnmcBuilder()
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 1, 2, 3)
+            .Build();
+        var declaredLength = checked((uint)(bytes.Length + 8));
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, sizeof(uint)), declaredLength);
+        var registry = await LoadRegistryAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var stream = new ObservingReadOnlyStream(
+            bytes,
+            maxBytesPerRead: 37,
+            cancellation,
+            cancelOnEndOfStream: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new AnmcUiInspector().InspectAsync(stream, registry, cancellation.Token));
+
+        Assert.Equal(bytes.Length, stream.TotalBytesRead);
+        Assert.True(stream.LargestRequestedRead <= 4096);
+    }
+
+    [Fact]
+    public async Task InspectAsyncKeepsCancellationObservableWhenDirectoryReadHitsEof()
+    {
+        var bytes = new SyntheticAnmcBuilder().Build()[..40];
+        var registry = await LoadRegistryAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var stream = new ObservingReadOnlyStream(
+            bytes,
+            maxBytesPerRead: 37,
+            cancellation,
+            cancelOnEndOfStream: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new AnmcUiInspector().InspectAsync(stream, registry, cancellation.Token));
+
+        Assert.Equal(bytes.Length, stream.TotalBytesRead);
+    }
+
+    [Fact]
+    public async Task InspectAsyncKeepsCancellationObservableWhenChunkReadHitsEof()
+    {
+        var complete = new SyntheticAnmcBuilder()
+            .AddUnknownChunk(0x58595A57, new byte[10])
+            .Build();
+        var bytes = complete[..85];
+        var registry = await LoadRegistryAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var stream = new ObservingReadOnlyStream(
+            bytes,
+            maxBytesPerRead: 37,
+            cancellation,
+            cancelOnEndOfStream: true);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new AnmcUiInspector().InspectAsync(stream, registry, cancellation.Token));
+
+        Assert.Equal(bytes.Length, stream.TotalBytesRead);
     }
 
     [Theory]
@@ -548,19 +637,27 @@ public sealed class AnmcUiInspectorTests : IDisposable
         private readonly int _maxBytesPerRead;
         private readonly CancellationTokenSource? _cancellation;
         private readonly long? _cancelAfterBytes;
+        private readonly bool _cancelOnEndOfStream;
         private bool _cancellationRequested;
 
         public ObservingReadOnlyStream(
             byte[] bytes,
             int maxBytesPerRead = int.MaxValue,
             CancellationTokenSource? cancellation = null,
-            long? cancelAfterBytes = null)
+            long? cancelAfterBytes = null,
+            bool cancelOnEndOfStream = false)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytesPerRead);
-            if ((cancellation is null) != (cancelAfterBytes is null))
+            if (cancellation is null && (cancelAfterBytes is not null || cancelOnEndOfStream))
             {
                 throw new ArgumentException(
-                    "Cancellation and cancelAfterBytes must be supplied together.");
+                    "A cancellation source is required when cancellation behavior is configured.");
+            }
+
+            if (cancellation is not null && cancelAfterBytes is null && !cancelOnEndOfStream)
+            {
+                throw new ArgumentException(
+                    "Configure cancellation by byte count, end of stream, or both.");
             }
 
             if (cancelAfterBytes <= 0)
@@ -571,6 +668,7 @@ public sealed class AnmcUiInspectorTests : IDisposable
             _maxBytesPerRead = maxBytesPerRead;
             _cancellation = cancellation;
             _cancelAfterBytes = cancelAfterBytes;
+            _cancelOnEndOfStream = cancelOnEndOfStream;
             _inner = new MemoryStream(bytes, writable: false);
         }
 
@@ -639,11 +737,12 @@ public sealed class AnmcUiInspectorTests : IDisposable
             var read = _inner.Read(destination[..bytesToRead]);
             TotalBytesRead += read;
             if (!_cancellationRequested &&
-                _cancelAfterBytes is { } cancelAfterBytes &&
-                TotalBytesRead >= cancelAfterBytes)
+                _cancellation is not null &&
+                ((_cancelOnEndOfStream && read == 0) ||
+                 (_cancelAfterBytes is { } cancelAfterBytes && TotalBytesRead >= cancelAfterBytes)))
             {
                 _cancellationRequested = true;
-                _cancellation?.Cancel();
+                _cancellation.Cancel();
             }
 
             return read;
