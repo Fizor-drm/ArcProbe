@@ -255,6 +255,84 @@ public sealed class UiTraceCommandTests
     }
 
     [Theory]
+    [InlineData("json")]
+    [InlineData("table")]
+    [InlineData("md")]
+    public async Task UiTraceFormatsCallsIndependentlyOfPermutationAndKeepsDistinctArguments(
+        string format)
+    {
+        await using var context = await UiTraceTestContext.CreateAsync();
+        var fixture = context.Fixture;
+        var calls = new[]
+        {
+            new XqCallReference(
+                fixture.ScriptUri,
+                "sub100",
+                "OpenMenu",
+                "sub200",
+                "DrawIcon",
+                sourceLine: 12,
+                arguments: ["slot", "cell"]),
+            new XqCallReference(
+                fixture.ScriptUri,
+                "sub100",
+                "OpenMenu",
+                "sub200",
+                "DrawIcon",
+                sourceLine: 12,
+                arguments: ["slot", "other"]),
+            new XqCallReference(
+                fixture.ScriptUri,
+                "sub101",
+                "OpenMenu",
+                "sub200",
+                "DrawIcon",
+                sourceLine: 12,
+                arguments: ["slot", "cell"]),
+            new XqCallReference(
+                fixture.ScriptUri,
+                "sub100",
+                "OpenAlternate",
+                "sub200",
+                "DrawIcon",
+                sourceLine: 12,
+                arguments: ["slot", "cell"]),
+        };
+        var forward = await InvokeAsync(
+            CreateServices(
+                fixture,
+                new FixtureXrefQuery(fixture, scriptCalls: calls),
+                new RecordingXqAnalyzer()),
+            fixture,
+            format,
+            includeCell: false,
+            includeComparison: false);
+        var reversed = await InvokeAsync(
+            CreateServices(
+                fixture,
+                new FixtureXrefQuery(fixture, scriptCalls: calls.Reverse().ToArray()),
+                new RecordingXqAnalyzer()),
+            fixture,
+            format,
+            includeCell: false,
+            includeComparison: false);
+
+        Assert.Equal(0, forward.ExitCode);
+        Assert.Equal(forward.Output, reversed.Output);
+        Assert.Contains("other", forward.Output, StringComparison.Ordinal);
+        Assert.Contains("cell", forward.Output, StringComparison.Ordinal);
+        Assert.Equal(
+            4,
+            forward.Output.Split('\n')
+                .Count(line => line.Contains(fixture.ScriptUri, StringComparison.Ordinal)));
+        if (format == "json")
+        {
+            using var document = JsonDocument.Parse(forward.Output);
+            Assert.Equal(4, document.RootElement.GetProperty("scripts").GetArrayLength());
+        }
+    }
+
+    [Theory]
     [InlineData("--cell-x", "1")]
     [InlineData("--cell-y", "1")]
     public async Task UiTraceRejectsPartialCellPairWithEnvironmentExitCode(

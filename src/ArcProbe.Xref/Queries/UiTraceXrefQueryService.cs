@@ -82,10 +82,7 @@ public sealed record UiTraceXrefResult
             .OrderBy(uri => uri, StringComparer.Ordinal)
             .ToArray());
         ScriptCalls = Array.AsReadOnly(scriptCalls
-            .OrderBy(call => call.ScriptUri, StringComparer.Ordinal)
-            .ThenBy(call => call.Caller, StringComparer.Ordinal)
-            .ThenBy(call => call.Callee, StringComparer.Ordinal)
-            .ThenBy(call => call.SourceLine ?? int.MaxValue)
+            .OrderBy(call => call, XqCallReference.SemanticComparer)
             .ToArray());
         Diagnostics = Array.AsReadOnly(diagnostics
             .OrderBy(diagnostic => diagnostic.Code, StringComparer.Ordinal)
@@ -295,10 +292,11 @@ public sealed class UiTraceXrefQueryService : IUiTraceXrefQuery
 
                     using var metadata = ParseMetadata(edge.ArgumentsJson, "CallsExternalSub edge");
                     var root = metadata.RootElement;
-                    var callerSubId = ReadOptionalString(root, "callerSubId") ?? script.DomainKey;
+                    var callerSubId = ReadOptionalString(root, "callerSubId") ?? ReadNodeSubId(script);
                     var callerName = ReadOptionalString(root, "callerMappedName");
-                    var calleeSubId = ReadOptionalString(root, "calleeSubId") ?? target.DomainKey;
+                    var calleeSubId = ReadOptionalString(root, "calleeSubId") ?? ReadNodeSubId(target);
                     var calleeName = ReadOptionalString(root, "calleeMappedName");
+                    var calleeScriptUri = ReadOptionalString(root, "calleeScriptUri");
                     var arguments = ReadOptionalArguments(root);
                     var sourceLine = ReadOptionalInt32(root, "sourceLine");
                     var call = new XqCallReference(
@@ -308,15 +306,9 @@ public sealed class UiTraceXrefQueryService : IUiTraceXrefQuery
                         calleeSubId,
                         calleeName,
                         sourceLine,
-                        arguments);
-                    var key = string.Join(
-                        '\u001f',
-                        call.ScriptUri,
-                        call.CallerSubId,
-                        call.CalleeSubId,
-                        call.SourceLine?.ToString(CultureInfo.InvariantCulture) ?? string.Empty,
-                        call.Arguments is null ? string.Empty : string.Join('\u001e', call.Arguments));
-                    calls.TryAdd(key, call);
+                        arguments,
+                        calleeScriptUri);
+                    calls.TryAdd(call.CreateSemanticKey(), call);
                 }
                 catch (Exception exception) when (IsMetadataFailure(exception))
                 {
@@ -378,6 +370,12 @@ public sealed class UiTraceXrefQueryService : IUiTraceXrefQuery
         }
 
         return property.GetString();
+    }
+
+    private static string ReadNodeSubId(XrefNode node)
+    {
+        using var metadata = ParseMetadata(node.MetadataJson, "XqScript node");
+        return ReadOptionalString(metadata.RootElement, "subId") ?? node.DomainKey;
     }
 
     private static int RequireInt32(JsonElement root, string propertyName, string context)

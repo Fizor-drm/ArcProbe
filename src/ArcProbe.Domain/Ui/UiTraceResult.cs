@@ -37,10 +37,7 @@ public sealed record UiTraceResult
             .ThenBy(layout => layout.TextureCrc32.Value)
             .ToArray());
         ScriptCalls = Array.AsReadOnly(scriptCalls
-            .OrderBy(call => call.ScriptUri, StringComparer.Ordinal)
-            .ThenBy(call => call.Caller, StringComparer.Ordinal)
-            .ThenBy(call => call.Callee, StringComparer.Ordinal)
-            .ThenBy(call => call.SourceLine ?? int.MaxValue)
+            .OrderBy(call => call, XqCallReference.SemanticComparer)
             .ToArray());
         Diagnostics = Array.AsReadOnly(diagnostics
             .OrderBy(diagnostic => diagnostic.Code, StringComparer.Ordinal)

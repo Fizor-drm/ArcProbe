@@ -25,6 +25,7 @@ public sealed class XqXrefIndexer
         var constantReferences = Materialize(constants);
         var layoutReferences = Materialize(layouts);
         var subscriptions = new Dictionary<string, SubscriptionDescriptor>(StringComparer.Ordinal);
+        var subscriptionsBySubId = new Dictionary<string, List<SubscriptionDescriptor>>(StringComparer.Ordinal);
         var scripts = new Dictionary<string, string>(StringComparer.Ordinal);
         var callEvidence = new List<CallEvidence>();
         var constantEvidence = new List<ConstantEvidence>();
@@ -33,26 +34,15 @@ public sealed class XqXrefIndexer
         foreach (var function in functionReferences)
         {
             ArgumentNullException.ThrowIfNull(function);
-            var subscription = GetSubscription(subscriptions, function.SubId);
-            subscription.AddSource(function.ScriptUri);
+            var subscription = GetSubscription(
+                subscriptions,
+                subscriptionsBySubId,
+                function.ScriptUri,
+                function.SubId);
             subscription.MarkDefined();
             subscription.MergeName(function.Name);
             subscription.MergeArguments(function.Arguments);
             subscription.MergeSourceLine(function.SourceLine);
-        }
-
-        foreach (var call in callReferences)
-        {
-            ArgumentNullException.ThrowIfNull(call);
-            var caller = GetSubscription(subscriptions, call.CallerSubId);
-            caller.AddSource(call.ScriptUri);
-            caller.MergeName(call.CallerName);
-
-            var callee = string.Equals(call.CalleeSubId, call.CallerSubId, StringComparison.Ordinal)
-                ? caller
-                : GetSubscription(subscriptions, call.CalleeSubId);
-            callee.MergeName(call.CalleeName);
-            callEvidence.Add(new CallEvidence(call, caller, callee));
         }
 
         foreach (var constant in constantReferences)
@@ -66,8 +56,11 @@ public sealed class XqXrefIndexer
             SubscriptionDescriptor? subscription = null;
             if (constant.FunctionSubId is not null)
             {
-                subscription = GetSubscription(subscriptions, constant.FunctionSubId);
-                subscription.AddSource(constant.ScriptUri);
+                subscription = GetSubscription(
+                    subscriptions,
+                    subscriptionsBySubId,
+                    constant.ScriptUri,
+                    constant.FunctionSubId);
                 subscription.MarkDefined();
             }
             else
@@ -84,8 +77,11 @@ public sealed class XqXrefIndexer
             SubscriptionDescriptor? subscription = null;
             if (layout.FunctionSubId is not null)
             {
-                subscription = GetSubscription(subscriptions, layout.FunctionSubId);
-                subscription.AddSource(layout.ScriptUri);
+                subscription = GetSubscription(
+                    subscriptions,
+                    subscriptionsBySubId,
+                    layout.ScriptUri,
+                    layout.FunctionSubId);
                 subscription.MarkDefined();
             }
             else
@@ -96,9 +92,30 @@ public sealed class XqXrefIndexer
             layoutEvidence.Add(new LayoutEvidence(layout, subscription));
         }
 
+        foreach (var call in callReferences)
+        {
+            ArgumentNullException.ThrowIfNull(call);
+            var caller = GetSubscription(
+                subscriptions,
+                subscriptionsBySubId,
+                call.ScriptUri,
+                call.CallerSubId);
+            caller.MergeName(call.CallerName);
+
+            var callee = ResolveCallee(
+                subscriptions,
+                subscriptionsBySubId,
+                call,
+                caller);
+            callee.MergeName(call.CalleeName);
+            callEvidence.Add(new CallEvidence(call, caller, callee));
+        }
+
         var nodes = new List<XrefNode>();
         var edges = new List<XrefEdge>();
-        foreach (var subscription in subscriptions.Values.OrderBy(item => item.SubId, StringComparer.Ordinal))
+        foreach (var subscription in subscriptions.Values
+                     .OrderBy(item => item.ScriptUri, StringComparer.Ordinal)
+                     .ThenBy(item => item.SubId, StringComparer.Ordinal))
         {
             nodes.Add(CreateSubscriptionNode(subscription));
         }
@@ -113,7 +130,7 @@ public sealed class XqXrefIndexer
             var constant = evidence.Constant;
             var sourceId = evidence.Subscription is null
                 ? CreateScriptNodeId(constant.ScriptUri)
-                : CreateSubscriptionNodeId(evidence.Subscription.SubId);
+                : CreateSubscriptionNodeId(evidence.Subscription.DomainKey);
             var targetId = CreateConstantNodeId(evidence.ConstantId.Key);
             nodes.Add(CreateConstantNode(targetId, evidence.ConstantId));
             edges.Add(new XrefEdge(
@@ -126,8 +143,8 @@ public sealed class XqXrefIndexer
         foreach (var evidence in callEvidence)
         {
             edges.Add(new XrefEdge(
-                CreateSubscriptionNodeId(evidence.Caller.SubId),
-                CreateSubscriptionNodeId(evidence.Callee.SubId),
+                CreateSubscriptionNodeId(evidence.Caller.DomainKey),
+                CreateSubscriptionNodeId(evidence.Callee.DomainKey),
                 CallsExternalSub,
                 CreateCallEdgeMetadata(evidence)));
         }
@@ -136,7 +153,7 @@ public sealed class XqXrefIndexer
         {
             var sourceId = evidence.Subscription is null
                 ? CreateScriptNodeId(evidence.Layout.ScriptUri)
-                : CreateSubscriptionNodeId(evidence.Subscription.SubId);
+                : CreateSubscriptionNodeId(evidence.Subscription.DomainKey);
             nodes.Add(XrefGraphSupport.CreateUiLayoutNode(evidence.Layout.LayoutUri));
             edges.Add(new XrefEdge(
                 sourceId,
@@ -154,18 +171,125 @@ public sealed class XqXrefIndexer
         return values?.ToArray() ?? [];
     }
 
+    public static string CreateSubscriptionDomainKey(string scriptUri, string subId)
+    {
+        if (string.IsNullOrWhiteSpace(scriptUri))
+        {
+            throw new ArgumentException("A script URI is required.", nameof(scriptUri));
+        }
+
+        if (string.IsNullOrWhiteSpace(subId))
+        {
+            throw new ArgumentException("A sub ID is required.", nameof(subId));
+        }
+
+        var normalizedScriptUri = scriptUri.Trim();
+        var normalizedSubId = subId.Trim();
+        return string.Concat(
+            "sub:",
+            normalizedScriptUri.Length.ToString(CultureInfo.InvariantCulture),
+            ":",
+            normalizedScriptUri,
+            ":",
+            normalizedSubId.Length.ToString(CultureInfo.InvariantCulture),
+            ":",
+            normalizedSubId);
+    }
+
+    public static string CreateUnresolvedSubscriptionDomainKey(string subId)
+    {
+        if (string.IsNullOrWhiteSpace(subId))
+        {
+            throw new ArgumentException("A sub ID is required.", nameof(subId));
+        }
+
+        var normalizedSubId = subId.Trim();
+        return string.Concat(
+            "unresolved:",
+            normalizedSubId.Length.ToString(CultureInfo.InvariantCulture),
+            ":",
+            normalizedSubId);
+    }
+
     private static SubscriptionDescriptor GetSubscription(
+        Dictionary<string, SubscriptionDescriptor> subscriptions,
+        Dictionary<string, List<SubscriptionDescriptor>> subscriptionsBySubId,
+        string scriptUri,
+        string subId)
+    {
+        var normalizedScriptUri = scriptUri.Trim();
+        var normalizedSubId = subId.Trim();
+        var domainKey = CreateSubscriptionDomainKey(normalizedScriptUri, normalizedSubId);
+        if (!subscriptions.TryGetValue(domainKey, out var subscription))
+        {
+            subscription = new SubscriptionDescriptor(normalizedScriptUri, normalizedSubId, domainKey);
+            subscriptions.Add(domainKey, subscription);
+            if (!subscriptionsBySubId.TryGetValue(normalizedSubId, out var sameSubId))
+            {
+                sameSubId = [];
+                subscriptionsBySubId.Add(normalizedSubId, sameSubId);
+            }
+
+            sameSubId.Add(subscription);
+        }
+
+        return subscription;
+    }
+
+    private static SubscriptionDescriptor GetUnresolvedSubscription(
         Dictionary<string, SubscriptionDescriptor> subscriptions,
         string subId)
     {
         var normalizedSubId = subId.Trim();
-        if (!subscriptions.TryGetValue(normalizedSubId, out var subscription))
+        var domainKey = CreateUnresolvedSubscriptionDomainKey(normalizedSubId);
+        if (!subscriptions.TryGetValue(domainKey, out var subscription))
         {
-            subscription = new SubscriptionDescriptor(normalizedSubId);
-            subscriptions.Add(normalizedSubId, subscription);
+            subscription = new SubscriptionDescriptor(scriptUri: null, normalizedSubId, domainKey);
+            subscriptions.Add(domainKey, subscription);
         }
 
         return subscription;
+    }
+
+    private static SubscriptionDescriptor ResolveCallee(
+        Dictionary<string, SubscriptionDescriptor> subscriptions,
+        Dictionary<string, List<SubscriptionDescriptor>> subscriptionsBySubId,
+        XqCallReference call,
+        SubscriptionDescriptor caller)
+    {
+        if (call.CalleeScriptUri is not null)
+        {
+            return string.Equals(call.CalleeScriptUri, call.ScriptUri, StringComparison.Ordinal) &&
+                   string.Equals(call.CalleeSubId, call.CallerSubId, StringComparison.Ordinal)
+                ? caller
+                : GetSubscription(
+                    subscriptions,
+                    subscriptionsBySubId,
+                    call.CalleeScriptUri,
+                    call.CalleeSubId);
+        }
+
+        if (string.Equals(call.CalleeSubId, call.CallerSubId, StringComparison.Ordinal))
+        {
+            return caller;
+        }
+
+        if (subscriptionsBySubId.TryGetValue(call.CalleeSubId, out var candidates))
+        {
+            var local = candidates.FirstOrDefault(candidate =>
+                string.Equals(candidate.ScriptUri, call.ScriptUri, StringComparison.Ordinal));
+            if (local is not null)
+            {
+                return local;
+            }
+
+            if (candidates.Count == 1)
+            {
+                return candidates[0];
+            }
+        }
+
+        return GetUnresolvedSubscription(subscriptions, call.CalleeSubId);
     }
 
     private static void AddScript(Dictionary<string, string> scripts, string scriptUri)
@@ -176,21 +300,17 @@ public sealed class XqXrefIndexer
 
     private static XrefNode CreateSubscriptionNode(SubscriptionDescriptor subscription)
     {
-        var sourceUri = subscription.SourceUris.Count switch
-        {
-            0 => string.Concat("xref://xq/sub/", Uri.EscapeDataString(subscription.SubId)),
-            1 => subscription.SourceUris.Single(),
-            _ => throw new InvalidOperationException(
-                $"XQ sub ID '{subscription.SubId}' belongs to more than one script."),
-        };
+        var sourceUri = subscription.ScriptUri ??
+            string.Concat("xref://xq/sub/", Uri.EscapeDataString(subscription.SubId));
 
         return XrefGraphSupport.CreateNode(
-            CreateSubscriptionNodeId(subscription.SubId),
+            CreateSubscriptionNodeId(subscription.DomainKey),
             "XqScript",
-            subscription.SubId,
+            subscription.DomainKey,
             sourceUri,
             writer =>
             {
+                XrefGraphSupport.WriteOptionalString(writer, "scriptUri", subscription.ScriptUri);
                 writer.WriteString("subId", subscription.SubId);
                 writer.WriteBoolean("defined", subscription.IsDefined);
                 XrefGraphSupport.WriteOptionalString(writer, "mappedName", subscription.Name);
@@ -217,7 +337,7 @@ public sealed class XqXrefIndexer
         return XrefGraphSupport.CreateNode(
             CreateScriptNodeId(scriptUri),
             "XqScript",
-            scriptUri,
+            string.Concat("script:", scriptUri),
             scriptUri,
             writer => writer.WriteString("scriptUri", scriptUri));
     }
@@ -240,6 +360,8 @@ public sealed class XqXrefIndexer
     {
         return XrefGraphSupport.CreateMetadataJson(writer =>
         {
+            writer.WriteString("callerScriptUri", evidence.Caller.ScriptUri ?? evidence.Call.ScriptUri);
+            XrefGraphSupport.WriteOptionalString(writer, "calleeScriptUri", evidence.Callee.ScriptUri);
             writer.WriteString("callerSubId", evidence.Caller.SubId);
             writer.WriteString("calleeSubId", evidence.Callee.SubId);
             XrefGraphSupport.WriteOptionalString(writer, "callerMappedName", evidence.Caller.Name);
@@ -270,6 +392,10 @@ public sealed class XqXrefIndexer
             writer.WriteString("kind", evidence.ConstantId.Kind);
             writer.WriteString("rawValue", evidence.Constant.RawValue);
             XrefGraphSupport.WriteOptionalString(writer, "name", evidence.Constant.Name);
+            XrefGraphSupport.WriteOptionalString(
+                writer,
+                "functionScriptUri",
+                evidence.Subscription?.ScriptUri);
             XrefGraphSupport.WriteOptionalString(writer, "functionSubId", evidence.Constant.FunctionSubId);
             if (evidence.Constant.SourceLine is not null)
             {
@@ -283,6 +409,10 @@ public sealed class XqXrefIndexer
         return XrefGraphSupport.CreateMetadataJson(writer =>
         {
             writer.WriteString("layoutUri", evidence.Layout.LayoutUri);
+            XrefGraphSupport.WriteOptionalString(
+                writer,
+                "functionScriptUri",
+                evidence.Subscription?.ScriptUri);
             XrefGraphSupport.WriteOptionalString(writer, "functionSubId", evidence.Layout.FunctionSubId);
             if (evidence.Layout.SourceLine is not null)
             {
@@ -328,7 +458,7 @@ public sealed class XqXrefIndexer
         return uint.TryParse(digits, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out crc32);
     }
 
-    private static string CreateSubscriptionNodeId(string subId) => string.Concat("xq-script:", subId);
+    private static string CreateSubscriptionNodeId(string domainKey) => string.Concat("xq-script:", domainKey);
 
     private static string CreateScriptNodeId(string scriptUri) => string.Concat("xq-script:script:", scriptUri);
 
@@ -338,14 +468,18 @@ public sealed class XqXrefIndexer
 
     private sealed class SubscriptionDescriptor
     {
-        public SubscriptionDescriptor(string subId)
+        public SubscriptionDescriptor(string? scriptUri, string subId, string domainKey)
         {
+            ScriptUri = scriptUri;
             SubId = subId;
+            DomainKey = domainKey;
         }
+
+        public string? ScriptUri { get; }
 
         public string SubId { get; }
 
-        public HashSet<string> SourceUris { get; } = new(StringComparer.Ordinal);
+        public string DomainKey { get; }
 
         public string? Name { get; private set; }
 
@@ -354,8 +488,6 @@ public sealed class XqXrefIndexer
         public int? SourceLine { get; private set; }
 
         public bool IsDefined { get; private set; }
-
-        public void AddSource(string scriptUri) => SourceUris.Add(scriptUri.Trim());
 
         public void MarkDefined() => IsDefined = true;
 

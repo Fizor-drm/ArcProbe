@@ -75,6 +75,61 @@ public sealed class UiTraceResultTests
     }
 
     [Fact]
+    public void ConstructorSortsScriptCallsByTheCompleteSemanticKeyForEveryPermutation()
+    {
+        var calls = new[]
+        {
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub200", "Draw", 10, ["slot"]),
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub200", "Draw", 10, ["slot", "cell"]),
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub200", "DrawAlternate", 10, ["slot"]),
+            Call("romfs:/script/a.xq", "sub100", "OpenAlternate", "sub200", "Draw", 10, ["slot"]),
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub201", "Draw", 10, ["slot"]),
+            Call(
+                "romfs:/script/a.xq",
+                "sub100",
+                "Open",
+                "sub200",
+                "Draw",
+                10,
+                ["slot"],
+                calleeScriptUri: "romfs:/script/b.xq"),
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub200", "Draw", 11, ["slot"]),
+            Call("romfs:/script/a.xq", "sub101", "Open", "sub200", "Draw", 10, ["slot"]),
+            Call("romfs:/script/b.xq", "sub100", "Open", "sub200", "Draw", 10, ["slot"]),
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub200", "Draw", int.MaxValue, ["line"]),
+            Call("romfs:/script/a.xq", "sub100", "Open", "sub200", "Draw", null, ["line"]),
+        };
+        var reference = new UiTraceResult("icon.xi", null, [], calls, []);
+        var permutations = new[]
+        {
+            calls.Reverse().ToArray(),
+            [
+                calls[4],
+                calls[8],
+                calls[0],
+                calls[10],
+                calls[6],
+                calls[2],
+                calls[7],
+                calls[9],
+                calls[1],
+                calls[5],
+                calls[3],
+            ],
+        };
+
+        var expectedKeys = reference.ScriptCalls.Select(call => call.CreateSemanticKey()).ToArray();
+        Assert.Equal(calls.Length, expectedKeys.Distinct(StringComparer.Ordinal).Count());
+        foreach (var permutation in permutations)
+        {
+            var result = new UiTraceResult("icon.xi", null, [], permutation, []);
+            Assert.Equal(
+                expectedKeys,
+                result.ScriptCalls.Select(call => call.CreateSemanticKey()));
+        }
+    }
+
+    [Fact]
     public void ConstructorUsesTextureCrc32ToBreakLayoutSortTies()
     {
         var highCrcLayout = Layout("romfs:/ui/a.xa", "icon.xi", 0, 0, 0x00000002);
@@ -168,4 +223,23 @@ public sealed class UiTraceResultTests
             new CellCoordinate(cellX, 0),
             slotIndex);
     }
+
+    private static XqCallReference Call(
+        string scriptUri,
+        string callerSubId,
+        string callerName,
+        string calleeSubId,
+        string calleeName,
+        int? sourceLine,
+        IEnumerable<string> arguments,
+        string? calleeScriptUri = null) =>
+        new(
+            scriptUri,
+            callerSubId,
+            callerName,
+            calleeSubId,
+            calleeName,
+            sourceLine,
+            arguments,
+            calleeScriptUri);
 }
