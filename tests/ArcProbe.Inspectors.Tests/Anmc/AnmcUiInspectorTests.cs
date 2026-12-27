@@ -1,6 +1,8 @@
 using System.Buffers.Binary;
 using ArcProbe.Domain.Diagnostics;
+using ArcProbe.Domain.Identifiers;
 using ArcProbe.Domain.Schema;
+using ArcProbe.Domain.Ui;
 using ArcProbe.Inspectors.Anmc;
 using ArcProbe.Tests.Synthetic.Anmc;
 
@@ -49,21 +51,70 @@ public sealed class AnmcUiInspectorTests : IDisposable
 
         Assert.Equal(2, result.Count);
         Assert.Equal(result.References, result);
-        var known = result[0];
+        var unknown = result[0];
+        Assert.Equal(UnknownTextureCrc32, unknown.TextureCrc32.Value);
+        Assert.Equal("0x0000BCDE", unknown.TextureName);
+        Assert.Equal(new UvRectangle(0.5f, 0.5f, 1f, 1f), unknown.UvRectangle);
+        Assert.Equal(new CellCoordinate(0, 2), unknown.CellCoordinate);
+        Assert.Equal(11, unknown.SlotIndex);
+
+        var known = result[1];
         Assert.Equal("anmc://stream", known.LayoutUri);
         Assert.Equal(KnownTextureCrc32, known.TextureCrc32.Value);
         Assert.Equal("known_texture.xi", known.TextureName);
-        Assert.Equal(new ArcProbe.Domain.Ui.UvRectangle(0.125f, 0.1f, 0.375f, 0.35f), known.UvRectangle);
-        Assert.Equal(new ArcProbe.Domain.Ui.CellCoordinate(20, 21), known.CellCoordinate);
+        Assert.Equal(new UvRectangle(0.125f, 0.1f, 0.375f, 0.35f), known.UvRectangle);
+        Assert.Equal(new CellCoordinate(20, 21), known.CellCoordinate);
         Assert.Equal(7, known.SlotIndex);
-
-        var unknown = result[1];
-        Assert.Equal(UnknownTextureCrc32, unknown.TextureCrc32.Value);
-        Assert.Equal("0x0000BCDE", unknown.TextureName);
-        Assert.Equal(new ArcProbe.Domain.Ui.UvRectangle(0.5f, 0.5f, 1f, 1f), unknown.UvRectangle);
-        Assert.Equal(new ArcProbe.Domain.Ui.CellCoordinate(0, 2), unknown.CellCoordinate);
-        Assert.Equal(11, unknown.SlotIndex);
         Assert.Empty(result.Diagnostics);
+    }
+
+    [Fact]
+    public async Task InspectAsyncOrdersReferencesCanonicallyForPermutedLayoutEntries()
+    {
+        var firstBytes = new SyntheticAnmcBuilder()
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 4, 5, 6)
+            .AddLayoutReference(UnknownTextureCrc32, 10, 10, 20, 20, 1, 2, 3)
+            .Build();
+        var secondBytes = new SyntheticAnmcBuilder()
+            .AddLayoutReference(UnknownTextureCrc32, 10, 10, 20, 20, 1, 2, 3)
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 4, 5, 6)
+            .Build();
+        var registry = await LoadRegistryAsync();
+
+        var first = await InspectAsync(firstBytes, registry);
+        var second = await InspectAsync(secondBytes, registry);
+
+        Assert.Equal(first.References, second.References);
+        Assert.Equal(
+            ["0x0000BCDE", "known_texture.xi"],
+            first.References.Select(reference => reference.TextureName));
+    }
+
+    [Fact]
+    public void AnmcInspectionResultCanonicalizesPermutedPublicCollections()
+    {
+        var zetaReference = CreateLayoutReference(0x22222222, "zeta.xi", 2, 2, 2);
+        var alphaReference = CreateLayoutReference(0x11111111, "alpha.xi", 1, 1, 1);
+        var highChunk = new AnmcUnknownChunk(0x22222222, 100, 2);
+        var lowChunk = new AnmcUnknownChunk(0x11111111, 20, 3);
+        var zetaDiagnostic = DiagnosticAt("L5-Z", "anmc://z");
+        var alphaDiagnostic = DiagnosticAt("L5-A", "anmc://a");
+
+        var forward = new AnmcInspectionResult(
+            [zetaReference, alphaReference],
+            [highChunk, lowChunk],
+            [zetaDiagnostic, alphaDiagnostic]);
+        var reverse = new AnmcInspectionResult(
+            [alphaReference, zetaReference],
+            [lowChunk, highChunk],
+            [alphaDiagnostic, zetaDiagnostic]);
+
+        Assert.Equal(forward.References, reverse.References);
+        Assert.Equal(["alpha.xi", "zeta.xi"], forward.References.Select(reference => reference.TextureName));
+        Assert.Equal(forward.UnknownChunks, reverse.UnknownChunks);
+        Assert.Equal([20u, 100u], forward.UnknownChunks.Select(chunk => chunk.Offset));
+        Assert.Equal(forward.Diagnostics, reverse.Diagnostics);
+        Assert.Equal(["L5-A", "L5-Z"], forward.Diagnostics.Select(diagnostic => diagnostic.Code));
     }
 
     [Fact]
@@ -132,12 +183,59 @@ public sealed class AnmcUiInspectorTests : IDisposable
 
         Assert.Empty(result.References);
         var diagnostic = Assert.Single(result.Diagnostics);
-        Assert.Equal(AnmcUiInspector.OutOfStreamReferenceCode, diagnostic.Code);
-        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
-        Assert.Equal("anmc://stream#0x00000030", diagnostic.Location);
         Assert.Equal(
-            $"stream ended before the referenced chunk range [0x00000048, 0x{complete.Length:X8}) could be read",
-            diagnostic.Actual);
+            new Diagnostic(
+                "L5-ANMC-REF-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000030",
+                $"referenced chunk range [0x00000048, 0x{complete.Length:X8}) within the ANMC stream",
+                $"stream ended before the referenced chunk range [0x00000048, 0x{complete.Length:X8}) could be read",
+                "Restore the complete ANMC chunk or reduce its declared offset and length."),
+            diagnostic);
+    }
+
+    [Fact]
+    public async Task InspectAsyncValidatesUnreferencedTailWithBoundedReads()
+    {
+        var fixture = new SyntheticAnmcBuilder()
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 1, 2, 3)
+            .Build();
+        var bytes = new byte[fixture.Length + 10_000];
+        fixture.CopyTo(bytes, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, sizeof(uint)), checked((uint)bytes.Length));
+        var registry = await LoadRegistryAsync();
+        using var stream = new ObservingReadOnlyStream(bytes, maxBytesPerRead: 37);
+
+        var result = await new AnmcUiInspector().InspectAsync(stream, registry, CancellationToken.None);
+
+        Assert.Single(result.References);
+        Assert.Empty(result.Diagnostics);
+        Assert.True(stream.LargestRequestedRead <= 4096);
+        Assert.Equal(bytes.Length, stream.TotalBytesRead);
+    }
+
+    [Fact]
+    public async Task InspectAsyncReturnsStableDiagnosticWhenUnreferencedTailIsTruncated()
+    {
+        var bytes = new SyntheticAnmcBuilder()
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 1, 2, 3)
+            .Build();
+        var declaredLength = checked((uint)(bytes.Length + 8));
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, sizeof(uint)), declaredLength);
+        var registry = await LoadRegistryAsync();
+
+        var result = await InspectAsync(bytes, registry);
+
+        Assert.Empty(result.References);
+        Assert.Equal(
+            new Diagnostic(
+                "L5-ANMC-LEN-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000010",
+                $"ANMC stream length 0x{declaredLength:X8}",
+                $"stream ended after 0x{bytes.Length:X8} bytes",
+                "Restore the bytes required to reach the declared ANMC stream length or correct the length field."),
+            Assert.Single(result.Diagnostics));
     }
 
     [Fact]
@@ -177,6 +275,49 @@ public sealed class AnmcUiInspectorTests : IDisposable
         Assert.Equal(0, stream.TotalBytesRead);
     }
 
+    [Fact]
+    public async Task InspectAsyncPropagatesCancellationDuringTraversalWithBoundedReads()
+    {
+        var bytes = new SyntheticAnmcBuilder()
+            .AddUnknownChunk(0x58595A57, new byte[10_000])
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 1, 2, 3)
+            .Build();
+        var registry = await LoadRegistryAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var stream = new ObservingReadOnlyStream(
+            bytes,
+            maxBytesPerRead: 37,
+            cancellation,
+            cancelAfterBytes: 100);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new AnmcUiInspector().InspectAsync(stream, registry, cancellation.Token));
+
+        Assert.True(stream.LargestRequestedRead <= 4096);
+        Assert.InRange(stream.TotalBytesRead, 100, bytes.Length - 1);
+    }
+
+    [Fact]
+    public async Task InspectAsyncHonorsCancellationTriggeredByFinalRead()
+    {
+        var bytes = new SyntheticAnmcBuilder()
+            .AddLayoutReference(KnownTextureCrc32, 0, 0, 10, 10, 1, 2, 3)
+            .Build();
+        var registry = await LoadRegistryAsync();
+        using var cancellation = new CancellationTokenSource();
+        using var stream = new ObservingReadOnlyStream(
+            bytes,
+            maxBytesPerRead: 37,
+            cancellation,
+            cancelAfterBytes: bytes.Length);
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => new AnmcUiInspector().InspectAsync(stream, registry, cancellation.Token));
+
+        Assert.Equal(bytes.Length, stream.TotalBytesRead);
+        Assert.True(stream.LargestRequestedRead <= 4096);
+    }
+
     [Theory]
     [InlineData(0, 0x00)]
     [InlineData(4, 0x02)]
@@ -200,6 +341,96 @@ public sealed class AnmcUiInspectorTests : IDisposable
         var registry = await LoadRegistryAsync();
 
         await Assert.ThrowsAsync<InvalidDataException>(() => InspectAsync(bytes, registry));
+    }
+
+    [Fact]
+    public async Task InspectAsyncReturnsStableDiagnosticWhenDirectoryIsTruncated()
+    {
+        var bytes = new SyntheticAnmcBuilder().Build()[..40];
+        var registry = await LoadRegistryAsync();
+
+        var result = await InspectAsync(bytes, registry);
+
+        Assert.Empty(result.References);
+        Assert.Equal(
+            new Diagnostic(
+                "L5-ANMC-DIR-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000014",
+                "complete 2-entry ANMC chunk directory ending at 0x00000040",
+                "stream ended after 0x00000028 bytes before the chunk directory was complete",
+                "Restore the complete ANMC chunk directory or reduce the declared chunk count."),
+            Assert.Single(result.Diagnostics));
+    }
+
+    [Fact]
+    public async Task InspectAsyncReturnsStableDiagnosticWhenDeclaredLengthCannotContainDirectory()
+    {
+        var bytes = new SyntheticAnmcBuilder().Build();
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(16, sizeof(uint)), 63);
+        var registry = await LoadRegistryAsync();
+
+        var result = await InspectAsync(bytes, registry);
+
+        Assert.Empty(result.References);
+        Assert.Equal(
+            new Diagnostic(
+                "L5-ANMC-DIR-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000014",
+                "complete 2-entry ANMC chunk directory ending at 0x00000040",
+                "declared stream length 0x0000003F is shorter than the chunk directory end",
+                "Restore the complete ANMC chunk directory or reduce the declared chunk count."),
+            Assert.Single(result.Diagnostics));
+    }
+
+    [Fact]
+    public async Task InspectAsyncReturnsStableDiagnosticWhenUnknownChunkIsTruncated()
+    {
+        var complete = new SyntheticAnmcBuilder()
+            .AddUnknownChunk(0x58595A57, new byte[10])
+            .Build();
+        var bytes = complete[..85];
+        var registry = await LoadRegistryAsync();
+
+        var result = await InspectAsync(bytes, registry);
+
+        Assert.Empty(result.References);
+        Assert.Equal(
+            new Diagnostic(
+                "L5-ANMC-REF-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000020",
+                "referenced chunk range [0x00000050, 0x0000005A) within the ANMC stream",
+                "stream ended before the referenced chunk range [0x00000050, 0x0000005A) could be read",
+                "Restore the complete ANMC chunk or reduce its declared offset and length."),
+            Assert.Single(result.Diagnostics));
+    }
+
+    [Fact]
+    public async Task InspectAsyncReturnsStableDiagnosticWhenChunkRangeExceedsUInt32()
+    {
+        var bytes = new SyntheticAnmcBuilder().Build();
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            bytes.AsSpan(SyntheticAnmcBuilder.DirectoryOffset + SyntheticAnmcBuilder.DirectoryChunkOffset, sizeof(uint)),
+            0xFFFFFFF0);
+        BinaryPrimitives.WriteUInt32LittleEndian(
+            bytes.AsSpan(SyntheticAnmcBuilder.DirectoryOffset + SyntheticAnmcBuilder.DirectoryChunkLength, sizeof(uint)),
+            0x20);
+        var registry = await LoadRegistryAsync();
+
+        var result = await InspectAsync(bytes, registry);
+
+        Assert.Empty(result.References);
+        Assert.Equal(
+            new Diagnostic(
+                "L5-ANMC-REF-001",
+                DiagnosticSeverity.Error,
+                "anmc://stream#0x00000020",
+                "chunk range [0xFFFFFFF0, 0x100000010) within ANMC stream length 0x00000048",
+                "chunk range [0xFFFFFFF0, 0x100000010) extends outside the ANMC stream",
+                "Correct the ANMC chunk offset and length so the referenced range stays within the stream."),
+            Assert.Single(result.Diagnostics));
     }
 
     [Fact]
@@ -258,6 +489,29 @@ public sealed class AnmcUiInspectorTests : IDisposable
         await Assert.ThrowsAsync<InvalidDataException>(() => InspectAsync(bytes, registry));
     }
 
+    private static UiLayoutReference CreateLayoutReference(
+        uint crc32,
+        string textureName,
+        int cellX,
+        int cellY,
+        int slotIndex) =>
+        new(
+            "anmc://stream",
+            Crc32Id.FromUInt32(crc32),
+            textureName,
+            new UvRectangle(0, 0, 1, 1),
+            new CellCoordinate(cellX, cellY),
+            slotIndex);
+
+    private static Diagnostic DiagnosticAt(string code, string location) =>
+        new(
+            code,
+            DiagnosticSeverity.Error,
+            location,
+            "expected",
+            "actual",
+            "remediation");
+
     private async Task<SchemaRegistry> LoadRegistryAsync()
     {
         await File.WriteAllTextAsync(
@@ -292,11 +546,31 @@ public sealed class AnmcUiInspectorTests : IDisposable
     {
         private readonly MemoryStream _inner;
         private readonly int _maxBytesPerRead;
+        private readonly CancellationTokenSource? _cancellation;
+        private readonly long? _cancelAfterBytes;
+        private bool _cancellationRequested;
 
-        public ObservingReadOnlyStream(byte[] bytes, int maxBytesPerRead = int.MaxValue)
+        public ObservingReadOnlyStream(
+            byte[] bytes,
+            int maxBytesPerRead = int.MaxValue,
+            CancellationTokenSource? cancellation = null,
+            long? cancelAfterBytes = null)
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxBytesPerRead);
+            if ((cancellation is null) != (cancelAfterBytes is null))
+            {
+                throw new ArgumentException(
+                    "Cancellation and cancelAfterBytes must be supplied together.");
+            }
+
+            if (cancelAfterBytes <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(cancelAfterBytes));
+            }
+
             _maxBytesPerRead = maxBytesPerRead;
+            _cancellation = cancellation;
+            _cancelAfterBytes = cancelAfterBytes;
             _inner = new MemoryStream(bytes, writable: false);
         }
 
@@ -364,6 +638,14 @@ public sealed class AnmcUiInspectorTests : IDisposable
             var bytesToRead = Math.Min(destination.Length, _maxBytesPerRead);
             var read = _inner.Read(destination[..bytesToRead]);
             TotalBytesRead += read;
+            if (!_cancellationRequested &&
+                _cancelAfterBytes is { } cancelAfterBytes &&
+                TotalBytesRead >= cancelAfterBytes)
+            {
+                _cancellationRequested = true;
+                _cancellation?.Cancel();
+            }
+
             return read;
         }
     }

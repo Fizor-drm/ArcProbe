@@ -18,6 +18,8 @@ public sealed class AnmcLayout
     public const int MaximumLayoutEntryCount = 65_536;
     public const string DefaultVirtualUri = "anmc://stream";
     public const string OutOfStreamReferenceCode = "L5-ANMC-REF-001";
+    public const string DirectoryStructureCode = "L5-ANMC-DIR-001";
+    public const string StreamLengthCode = "L5-ANMC-LEN-001";
 
     private const int ReadBufferLength = 4096;
     private const int DirectoryKindOffset = 0;
@@ -36,10 +38,10 @@ public sealed class AnmcLayout
         LayoutUri = layoutUri;
         SourceWidth = sourceWidth;
         SourceHeight = sourceHeight;
-        TextureCrc32Values = textureCrc32Values;
-        References = references;
-        UnknownChunks = unknownChunks;
-        Diagnostics = diagnostics;
+        TextureCrc32Values = Array.AsReadOnly(textureCrc32Values.ToArray());
+        References = CanonicalRawReferences(references, TextureCrc32Values);
+        UnknownChunks = CanonicalUnknownChunks(unknownChunks);
+        Diagnostics = CanonicalDiagnostics(diagnostics);
     }
 
     public string LayoutUri { get; }
@@ -52,6 +54,9 @@ public sealed class AnmcLayout
 
     public IReadOnlyList<Diagnostic> Diagnostics { get; }
 
+    /// <summary>
+    /// Texture table order is retained because layout entries reference rows by index.
+    /// </summary>
     internal IReadOnlyList<uint> TextureCrc32Values { get; }
 
     internal IReadOnlyList<AnmcRawLayoutReference> References { get; }
@@ -84,20 +89,46 @@ public sealed class AnmcLayout
         var directoryEnd = checked((ulong)HeaderLength + ((ulong)chunkCount * DirectoryEntryLength));
         if (directoryEnd > declaredLength)
         {
-            throw new InvalidDataException(
-                "The ANMC chunk directory extends beyond the declared stream length.");
+            return new AnmcLayout(
+                layoutUri,
+                sourceWidth,
+                sourceHeight,
+                [],
+                [],
+                [],
+                [DirectoryDeclaredLengthDiagnostic(
+                    layoutUri,
+                    checked((int)chunkCount),
+                    directoryEnd,
+                    declaredLength)]);
         }
 
-        var directory = await ReadDirectoryAsync(
+        var directoryResult = await ReadDirectoryAsync(
             source,
             checked((int)chunkCount),
+            directoryEnd,
+            layoutUri,
             cancellationToken);
+        if (directoryResult.Diagnostic is not null)
+        {
+            return new AnmcLayout(
+                layoutUri,
+                sourceWidth,
+                sourceHeight,
+                [],
+                [],
+                [],
+                [directoryResult.Diagnostic]);
+        }
+
+        var directory = directoryResult.References;
         var diagnostics = new List<Diagnostic>();
         var unknownChunks = new List<AnmcUnknownChunk>();
         IReadOnlyList<uint>? textureCrc32Values = null;
         IReadOnlyList<AnmcRawLayoutReference>? layoutReferences = null;
         var readBuffer = new byte[ReadBufferLength];
         var cursor = directoryEnd;
+        var streamEndedDuringChunk = false;
 
         foreach (var reference in directory.OrderBy(item => item.Offset).ThenBy(item => item.EntryIndex))
         {
@@ -177,7 +208,22 @@ public sealed class AnmcLayout
                     reference.DirectoryOffset,
                     reference.Offset,
                     reference.Length));
+                streamEndedDuringChunk = true;
                 break;
+            }
+        }
+
+        if (!streamEndedDuringChunk)
+        {
+            var actualLength = await ReadToDeclaredLengthAsync(
+                source,
+                cursor,
+                declaredLength,
+                readBuffer,
+                cancellationToken);
+            if (actualLength < declaredLength)
+            {
+                diagnostics.Add(StreamLengthDiagnostic(layoutUri, declaredLength, actualLength));
             }
         }
 
@@ -253,24 +299,30 @@ public sealed class AnmcLayout
         return (sourceWidth, sourceHeight, declaredLength, chunkCount);
     }
 
-    private static async Task<IReadOnlyList<ChunkReference>> ReadDirectoryAsync(
+    private static async Task<DirectoryReadResult> ReadDirectoryAsync(
         Stream source,
         int chunkCount,
+        ulong directoryEnd,
+        string layoutUri,
         CancellationToken cancellationToken)
     {
         var result = new ChunkReference[chunkCount];
         var entry = new byte[DirectoryEntryLength];
+        var bytesRead = (ulong)HeaderLength;
         for (var index = 0; index < chunkCount; index++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            try
+            var filled = await ReadToFillOrEndAsync(source, entry, cancellationToken);
+            bytesRead += checked((ulong)filled);
+            if (filled != entry.Length)
             {
-                await ReadExactlyAsync(source, entry, cancellationToken);
-            }
-            catch (AnmcChunkTruncatedException)
-            {
-                throw new InvalidDataException(
-                    "The ANMC stream ended before the declared chunk directory was complete.");
+                return new DirectoryReadResult(
+                    [],
+                    DirectoryTruncatedDiagnostic(
+                        layoutUri,
+                        chunkCount,
+                        directoryEnd,
+                        bytesRead));
             }
 
             var directoryOffset = checked((uint)(HeaderLength + (index * DirectoryEntryLength)));
@@ -282,7 +334,7 @@ public sealed class AnmcLayout
                 BinaryPrimitives.ReadUInt32LittleEndian(entry.AsSpan(DirectoryChunkLength)));
         }
 
-        return Array.AsReadOnly(result);
+        return new DirectoryReadResult(Array.AsReadOnly(result), Diagnostic: null);
     }
 
     private static async Task<IReadOnlyList<uint>> ReadTextureTableAsync(
@@ -385,7 +437,55 @@ public sealed class AnmcLayout
             }
 
             offset += read;
+            cancellationToken.ThrowIfCancellationRequested();
         }
+    }
+
+    private static async Task<int> ReadToFillOrEndAsync(
+        Stream source,
+        Memory<byte> destination,
+        CancellationToken cancellationToken)
+    {
+        var offset = 0;
+        while (offset < destination.Length)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var read = await source.ReadAsync(destination[offset..], cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            offset += read;
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return offset;
+    }
+
+    private static async Task<ulong> ReadToDeclaredLengthAsync(
+        Stream source,
+        ulong currentLength,
+        uint declaredLength,
+        byte[] buffer,
+        CancellationToken cancellationToken)
+    {
+        var length = currentLength;
+        while (length < declaredLength)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var bytesToRead = checked((int)Math.Min((ulong)buffer.Length, declaredLength - length));
+            var read = await source.ReadAsync(buffer.AsMemory(0, bytesToRead), cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            length += checked((ulong)read);
+            cancellationToken.ThrowIfCancellationRequested();
+        }
+
+        return length;
     }
 
     private static async Task SkipExactlyAsync(
@@ -403,7 +503,15 @@ public sealed class AnmcLayout
         }
     }
 
-    private static IReadOnlyList<Diagnostic> CanonicalDiagnostics(IEnumerable<Diagnostic> diagnostics) =>
+    internal static IReadOnlyList<AnmcUnknownChunk> CanonicalUnknownChunks(
+        IEnumerable<AnmcUnknownChunk> unknownChunks) =>
+        Array.AsReadOnly(unknownChunks
+            .OrderBy(chunk => chunk.Offset)
+            .ThenBy(chunk => chunk.Length)
+            .ThenBy(chunk => chunk.Type)
+            .ToArray());
+
+    internal static IReadOnlyList<Diagnostic> CanonicalDiagnostics(IEnumerable<Diagnostic> diagnostics) =>
         Array.AsReadOnly(diagnostics
             .OrderBy(diagnostic => diagnostic.Code, StringComparer.Ordinal)
             .ThenBy(diagnostic => diagnostic.Severity)
@@ -411,6 +519,24 @@ public sealed class AnmcLayout
             .ThenBy(diagnostic => diagnostic.Expected, StringComparer.Ordinal)
             .ThenBy(diagnostic => diagnostic.Actual, StringComparer.Ordinal)
             .ThenBy(diagnostic => diagnostic.RemediationHint, StringComparer.Ordinal)
+            .ToArray());
+
+    private static IReadOnlyList<AnmcRawLayoutReference> CanonicalRawReferences(
+        IEnumerable<AnmcRawLayoutReference> references,
+        IReadOnlyList<uint> textureCrc32Values) =>
+        Array.AsReadOnly(references
+            .OrderBy(
+                reference => reference.TextureIndex < textureCrc32Values.Count
+                    ? textureCrc32Values[checked((int)reference.TextureIndex)]
+                    : uint.MaxValue)
+            .ThenBy(reference => reference.TextureIndex)
+            .ThenBy(reference => reference.MinU)
+            .ThenBy(reference => reference.MinV)
+            .ThenBy(reference => reference.MaxU)
+            .ThenBy(reference => reference.MaxV)
+            .ThenBy(reference => reference.CellX)
+            .ThenBy(reference => reference.CellY)
+            .ThenBy(reference => reference.SlotIndex)
             .ToArray());
 
     private static Diagnostic OutOfStreamDiagnostic(
@@ -450,6 +576,48 @@ public sealed class AnmcLayout
             "Restore the complete ANMC chunk or reduce its declared offset and length.");
     }
 
+    private static Diagnostic DirectoryDeclaredLengthDiagnostic(
+        string layoutUri,
+        int chunkCount,
+        ulong directoryEnd,
+        uint declaredLength) =>
+        new(
+            DirectoryStructureCode,
+            DiagnosticSeverity.Error,
+            DiagnosticLocation(layoutUri, 20),
+            FormattableString.Invariant(
+                $"complete {chunkCount}-entry ANMC chunk directory ending at 0x{directoryEnd:X8}"),
+            FormattableString.Invariant(
+                $"declared stream length 0x{declaredLength:X8} is shorter than the chunk directory end"),
+            "Restore the complete ANMC chunk directory or reduce the declared chunk count.");
+
+    private static Diagnostic DirectoryTruncatedDiagnostic(
+        string layoutUri,
+        int chunkCount,
+        ulong directoryEnd,
+        ulong bytesRead) =>
+        new(
+            DirectoryStructureCode,
+            DiagnosticSeverity.Error,
+            DiagnosticLocation(layoutUri, 20),
+            FormattableString.Invariant(
+                $"complete {chunkCount}-entry ANMC chunk directory ending at 0x{directoryEnd:X8}"),
+            FormattableString.Invariant(
+                $"stream ended after 0x{bytesRead:X8} bytes before the chunk directory was complete"),
+            "Restore the complete ANMC chunk directory or reduce the declared chunk count.");
+
+    private static Diagnostic StreamLengthDiagnostic(
+        string layoutUri,
+        uint declaredLength,
+        ulong actualLength) =>
+        new(
+            StreamLengthCode,
+            DiagnosticSeverity.Error,
+            DiagnosticLocation(layoutUri, 16),
+            FormattableString.Invariant($"ANMC stream length 0x{declaredLength:X8}"),
+            FormattableString.Invariant($"stream ended after 0x{actualLength:X8} bytes"),
+            "Restore the bytes required to reach the declared ANMC stream length or correct the length field.");
+
     private static string DiagnosticLocation(string layoutUri, uint directoryOffset) =>
         FormattableString.Invariant($"{layoutUri}#0x{directoryOffset:X8}");
 
@@ -469,6 +637,10 @@ public sealed class AnmcLayout
         uint Type,
         uint Offset,
         uint Length);
+
+    private sealed record DirectoryReadResult(
+        IReadOnlyList<ChunkReference> References,
+        Diagnostic? Diagnostic);
 
     private sealed class AnmcChunkTruncatedException : Exception
     {

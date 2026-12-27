@@ -10,6 +10,8 @@ public sealed class AnmcUiInspector
 {
     public const string DefaultVirtualUri = AnmcLayout.DefaultVirtualUri;
     public const string OutOfStreamReferenceCode = AnmcLayout.OutOfStreamReferenceCode;
+    public const string DirectoryStructureCode = AnmcLayout.DirectoryStructureCode;
+    public const string StreamLengthCode = AnmcLayout.StreamLengthCode;
 
     public Task<AnmcInspectionResult> InspectAsync(
         Stream source,
@@ -104,10 +106,21 @@ public sealed class AnmcInspectionResult : IReadOnlyList<UiLayoutReference>
         ArgumentNullException.ThrowIfNull(references);
         ArgumentNullException.ThrowIfNull(unknownChunks);
         ArgumentNullException.ThrowIfNull(diagnostics);
-        _references = Array.AsReadOnly(references.ToArray());
+        _references = Array.AsReadOnly(references
+            .OrderBy(reference => reference.LayoutUri, StringComparer.Ordinal)
+            .ThenBy(reference => reference.TextureName, StringComparer.Ordinal)
+            .ThenBy(reference => reference.CellCoordinate.X)
+            .ThenBy(reference => reference.CellCoordinate.Y)
+            .ThenBy(reference => reference.SlotIndex)
+            .ThenBy(reference => reference.UvRectangle.MinU)
+            .ThenBy(reference => reference.UvRectangle.MinV)
+            .ThenBy(reference => reference.UvRectangle.MaxU)
+            .ThenBy(reference => reference.UvRectangle.MaxV)
+            .ThenBy(reference => reference.TextureCrc32.Value)
+            .ToArray());
         References = _references;
-        UnknownChunks = Array.AsReadOnly(unknownChunks.ToArray());
-        Diagnostics = Array.AsReadOnly(diagnostics.ToArray());
+        UnknownChunks = AnmcLayout.CanonicalUnknownChunks(unknownChunks);
+        Diagnostics = AnmcLayout.CanonicalDiagnostics(diagnostics);
     }
 
     public IReadOnlyList<UiLayoutReference> References { get; }
