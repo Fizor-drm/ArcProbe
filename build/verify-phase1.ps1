@@ -7,7 +7,184 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $solutionPath = Join-Path $repoRoot 'ArcProbe.sln'
 $cliAssemblyPath = Join-Path $repoRoot 'src/ArcProbe.Cli/bin/Release/net8.0/ArcProbe.Cli.dll'
-$pushedLocation = $false
+
+function Get-ProjectDirectories {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $RepositoryRoot
+    )
+
+    $directories = @()
+    foreach ($scopeName in @('src', 'tests')) {
+        $scopePath = Join-Path $RepositoryRoot $scopeName
+        if (-not (Test-Path -LiteralPath $scopePath -PathType Container)) {
+            continue
+        }
+
+        $projectFiles = @(Get-ChildItem -LiteralPath $scopePath -Recurse -File -Filter '*.csproj')
+        foreach ($projectFile in $projectFiles) {
+            $directories += $projectFile.Directory.FullName
+        }
+    }
+
+    return @($directories | Sort-Object -Unique)
+}
+
+function Get-ArtifactSnapshot {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $RepositoryRoot
+    )
+
+    $projectDirectories = @(Get-ProjectDirectories -RepositoryRoot $RepositoryRoot)
+    $existingOutputRoots = @{}
+    $existingTestResultRoots = @{}
+    $existingTestResultEntries = @{}
+
+    foreach ($projectDirectory in $projectDirectories) {
+        foreach ($outputName in @('bin', 'obj')) {
+            $outputPath = Join-Path $projectDirectory $outputName
+            if (Test-Path -LiteralPath $outputPath -PathType Container) {
+                $existingOutputRoots[[IO.Path]::GetFullPath($outputPath)] = $true
+            }
+        }
+
+        $testResultsPath = Join-Path $projectDirectory 'TestResults'
+        if (Test-Path -LiteralPath $testResultsPath -PathType Container) {
+            $resolvedTestResultsPath = [IO.Path]::GetFullPath($testResultsPath)
+            $existingTestResultRoots[$resolvedTestResultsPath] = $true
+            foreach ($entry in @(Get-ChildItem -LiteralPath $resolvedTestResultsPath -Force)) {
+                $existingTestResultEntries[$entry.FullName] = $true
+            }
+        }
+    }
+
+    return [pscustomobject] @{
+        RepositoryRoot = [IO.Path]::GetFullPath($RepositoryRoot)
+        ProjectDirectories = $projectDirectories
+        ExistingOutputRoots = $existingOutputRoots
+        ExistingTestResultRoots = $existingTestResultRoots
+        ExistingTestResultEntries = $existingTestResultEntries
+    }
+}
+
+function Assert-PathInsideRepository {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string] $Path,
+
+        [Parameter(Mandatory = $true)]
+        [string] $RepositoryRoot
+    )
+
+    $workspacePrefix = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd(
+        [IO.Path]::DirectorySeparatorChar,
+        [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    $resolvedPath = [IO.Path]::GetFullPath($Path)
+    if (-not $resolvedPath.StartsWith($workspacePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Refusing to clean generated path outside the repository: $resolvedPath"
+    }
+}
+
+function Remove-GeneratedArtifacts {
+    param(
+        [Parameter(Mandatory = $true)]
+        [pscustomobject] $Snapshot
+    )
+
+    foreach ($projectDirectory in @($Snapshot.ProjectDirectories)) {
+        foreach ($outputName in @('bin', 'obj')) {
+            $outputPath = [IO.Path]::GetFullPath((Join-Path $projectDirectory $outputName))
+            if (
+                (Test-Path -LiteralPath $outputPath -PathType Container) -and
+                (-not $Snapshot.ExistingOutputRoots.ContainsKey($outputPath))
+            ) {
+                Assert-PathInsideRepository -Path $outputPath -RepositoryRoot $Snapshot.RepositoryRoot
+                [IO.Directory]::Delete($outputPath, $true)
+            }
+        }
+
+        $testResultsPath = [IO.Path]::GetFullPath((Join-Path $projectDirectory 'TestResults'))
+        if (-not (Test-Path -LiteralPath $testResultsPath -PathType Container)) {
+            continue
+        }
+
+        if (-not $Snapshot.ExistingTestResultRoots.ContainsKey($testResultsPath)) {
+            Assert-PathInsideRepository -Path $testResultsPath -RepositoryRoot $Snapshot.RepositoryRoot
+            [IO.Directory]::Delete($testResultsPath, $true)
+            continue
+        }
+
+        foreach ($entry in @(Get-ChildItem -LiteralPath $testResultsPath -Force)) {
+            if ($Snapshot.ExistingTestResultEntries.ContainsKey($entry.FullName)) {
+                continue
+            }
+
+            Assert-PathInsideRepository -Path $entry.FullName -RepositoryRoot $Snapshot.RepositoryRoot
+            if ($entry.PSIsContainer) {
+                [IO.Directory]::Delete($entry.FullName, $true)
+            }
+            else {
+                [IO.File]::Delete($entry.FullName)
+            }
+        }
+    }
+}
+
+function Invoke-ArtifactCleanupSelfTest {
+    $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) (
+        'arcprobe-artifact-selftest-' + [Guid]::NewGuid().ToString('N'))
+    $sourceProject = Join-Path $temporaryRoot 'src/ProjectA'
+    $testProject = Join-Path $temporaryRoot 'tests/ProjectB'
+
+    try {
+        [IO.Directory]::CreateDirectory($sourceProject) | Out-Null
+        [IO.Directory]::CreateDirectory($testProject) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $sourceProject 'ProjectA.csproj'), '<Project />')
+        [IO.File]::WriteAllText((Join-Path $testProject 'ProjectB.csproj'), '<Project />')
+
+        $existingObj = Join-Path $sourceProject 'obj'
+        $existingResults = Join-Path $testProject 'TestResults/existing'
+        [IO.Directory]::CreateDirectory($existingObj) | Out-Null
+        [IO.Directory]::CreateDirectory($existingResults) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $existingObj 'keep.txt'), 'keep')
+        [IO.File]::WriteAllText((Join-Path $existingResults 'keep.txt'), 'keep')
+
+        $snapshot = Get-ArtifactSnapshot -RepositoryRoot $temporaryRoot
+
+        $newBin = Join-Path $sourceProject 'bin'
+        $newObj = Join-Path $testProject 'obj'
+        $newResults = Join-Path $testProject 'TestResults/new-run'
+        [IO.Directory]::CreateDirectory($newBin) | Out-Null
+        [IO.Directory]::CreateDirectory($newObj) | Out-Null
+        [IO.Directory]::CreateDirectory($newResults) | Out-Null
+        [IO.File]::WriteAllText((Join-Path $newBin 'generated.dll'), 'generated')
+        [IO.File]::WriteAllText((Join-Path $newObj 'generated.assets.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $newResults 'coverage.cobertura.xml'), '<coverage />')
+
+        Remove-GeneratedArtifacts -Snapshot $snapshot
+
+        if (
+            (Test-Path -LiteralPath $newBin) -or
+            (Test-Path -LiteralPath $newObj) -or
+            (Test-Path -LiteralPath $newResults)
+        ) {
+            throw 'Artifact cleanup self-test left a newly generated directory behind.'
+        }
+
+        if (
+            (-not (Test-Path -LiteralPath (Join-Path $existingObj 'keep.txt'))) -or
+            (-not (Test-Path -LiteralPath (Join-Path $existingResults 'keep.txt')))
+        ) {
+            throw 'Artifact cleanup self-test removed a pre-existing artifact.'
+        }
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryRoot) {
+            [IO.Directory]::Delete($temporaryRoot, $true)
+        }
+    }
+}
 
 function Invoke-CheckedCommand {
     param(
@@ -107,6 +284,11 @@ function Write-SyntheticProfile {
     [IO.File]::WriteAllText($Path, $json)
 }
 
+$artifactSnapshot = $null
+$pushedLocation = $false
+$exitCode = 0
+$successMessage = ''
+
 try {
     Push-Location $repoRoot
     $pushedLocation = $true
@@ -114,6 +296,9 @@ try {
     if (-not (Test-Path -LiteralPath $solutionPath -PathType Leaf)) {
         throw "Solution not found at '$solutionPath'."
     }
+
+    Invoke-ArtifactCleanupSelfTest
+    $artifactSnapshot = Get-ArtifactSnapshot -RepositoryRoot $repoRoot
 
     Invoke-CheckedCommand -Name 'Restore' -CommandArguments @('restore', $solutionPath)
     Invoke-CheckedCommand -Name 'Release build' -CommandArguments @(
@@ -133,7 +318,8 @@ try {
         throw "Built CLI assembly not found at '$cliAssemblyPath'."
     }
 
-    $smokeDirectory = Join-Path ([IO.Path]::GetTempPath()) ('arcprobe-phase1-' + [Guid]::NewGuid().ToString('N'))
+    $smokeDirectory = Join-Path ([IO.Path]::GetTempPath()) (
+        'arcprobe-phase1-' + [Guid]::NewGuid().ToString('N'))
     [IO.Directory]::CreateDirectory($smokeDirectory) | Out-Null
     try {
         $profilePath = Join-Path $smokeDirectory 'synthetic.profile.json'
@@ -189,18 +375,31 @@ try {
     }
     finally {
         if (Test-Path -LiteralPath $smokeDirectory) {
-            Remove-Item -LiteralPath $smokeDirectory -Recurse -Force
+            [IO.Directory]::Delete($smokeDirectory, $true)
         }
     }
 
-    Write-Host 'PASS: restore, Release build, full tests with coverage, and CLI synthetic smoke checks succeeded.'
+    $successMessage = 'PASS: restore, Release build, full tests with coverage, and CLI synthetic smoke checks succeeded.'
 }
 catch {
     [Console]::Error.WriteLine('FAIL: ' + $_.Exception.Message)
-    exit 1
+    $exitCode = 1
 }
 finally {
-    if ($pushedLocation) {
-        Pop-Location
+    try {
+        if ($null -ne $artifactSnapshot) {
+            Remove-GeneratedArtifacts -Snapshot $artifactSnapshot
+        }
+    }
+    finally {
+        if ($pushedLocation) {
+            Pop-Location
+        }
     }
 }
+
+if ($exitCode -ne 0) {
+    exit $exitCode
+}
+
+Write-Host $successMessage
