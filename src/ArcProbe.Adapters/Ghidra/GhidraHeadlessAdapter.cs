@@ -85,7 +85,7 @@ public sealed class GhidraHeadlessAdapter
 
         var resolvedCacheDirectory = cacheDirectory is null
             ? null
-            : Path.TrimEndingDirectorySeparator(Path.GetFullPath(cacheDirectory));
+            : GhidraCachePathPolicy.NormalizeCacheRoot(cacheDirectory);
         if (cache is not null)
         {
             if (string.IsNullOrWhiteSpace(cache.CacheDirectory))
@@ -95,8 +95,7 @@ public sealed class GhidraHeadlessAdapter
                     nameof(cache));
             }
 
-            var cacheProvidedDirectory = Path.TrimEndingDirectorySeparator(
-                Path.GetFullPath(cache.CacheDirectory));
+            var cacheProvidedDirectory = GhidraCachePathPolicy.NormalizeCacheRoot(cache.CacheDirectory);
             if (resolvedCacheDirectory is not null &&
                 !string.Equals(
                     resolvedCacheDirectory,
@@ -130,7 +129,15 @@ public sealed class GhidraHeadlessAdapter
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
-        ValidateProjectDirectory(request.ProjectDirectory);
+        if (_cacheDirectory is null)
+        {
+            throw new InvalidOperationException(
+                "A configured Ghidra cache directory is required to contain the headless project directory.");
+        }
+
+        GhidraCachePathPolicy.ValidateProjectDirectory(
+            _cacheDirectory,
+            request.ProjectDirectory);
 
         if (_cache is not null)
         {
@@ -178,83 +185,6 @@ public sealed class GhidraHeadlessAdapter
         }
 
         return parsed;
-    }
-
-    private void ValidateProjectDirectory(string projectDirectory)
-    {
-        if (_cacheDirectory is null)
-        {
-            throw new InvalidOperationException(
-                "A configured Ghidra cache directory is required to contain the headless project directory.");
-        }
-
-        var cacheRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_cacheDirectory));
-        var projectPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(projectDirectory));
-        var relativePath = Path.GetRelativePath(cacheRoot, projectPath);
-        if (relativePath == "." ||
-            relativePath == ".." ||
-            relativePath.StartsWith(
-                $"..{Path.DirectorySeparatorChar}",
-                StringComparison.Ordinal) ||
-            Path.IsPathRooted(relativePath))
-        {
-            throw new ArgumentException(
-                "The Ghidra project directory must be a child of the configured cache directory.",
-                nameof(projectDirectory));
-        }
-
-        RejectReparsePointAncestors(cacheRoot, projectPath);
-    }
-
-    private static void RejectReparsePointAncestors(string cacheRoot, string projectPath)
-    {
-        var current = projectPath;
-        while (!string.Equals(current, cacheRoot, PathComparison))
-        {
-            try
-            {
-                var attributes = File.GetAttributes(current);
-                if ((attributes & FileAttributes.ReparsePoint) != 0)
-                {
-                    throw new ArgumentException(
-                        "The Ghidra project directory cannot traverse a reparse point inside the cache directory.",
-                        nameof(projectPath));
-                }
-
-                if ((attributes & FileAttributes.Directory) == 0)
-                {
-                    throw new ArgumentException(
-                        "Every existing component of the Ghidra project path must be a directory.",
-                        nameof(projectPath));
-                }
-            }
-            catch (ArgumentException)
-            {
-                throw;
-            }
-            catch (FileNotFoundException)
-            {
-            }
-            catch (DirectoryNotFoundException)
-            {
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-            {
-                throw new InvalidOperationException(
-                    "The Ghidra project directory containment could not be verified.",
-                    exception);
-            }
-
-            var parent = Path.GetDirectoryName(current);
-            if (parent is null || string.Equals(parent, current, PathComparison))
-            {
-                throw new ArgumentException(
-                    "The Ghidra project directory must be a child of the configured cache directory.",
-                    nameof(projectPath));
-            }
-
-            current = Path.TrimEndingDirectorySeparator(parent);
-        }
     }
 
     private ProcessSpec CreateProcessSpecification(GhidraRequest request)
@@ -592,6 +522,7 @@ public sealed class GhidraHeadlessAdapter
     private static StringComparison PathComparison => OperatingSystem.IsWindows()
         ? StringComparison.OrdinalIgnoreCase
         : StringComparison.Ordinal;
+
 }
 
 public enum GhidraAdapterFailureKind

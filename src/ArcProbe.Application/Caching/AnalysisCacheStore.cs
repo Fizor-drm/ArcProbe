@@ -32,7 +32,7 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
         ArgumentException.ThrowIfNullOrWhiteSpace(adapterVersion);
         ArgumentException.ThrowIfNullOrWhiteSpace(schemaVersion);
 
-        _cacheDirectory = Path.GetFullPath(cacheDirectory);
+        _cacheDirectory = GhidraCachePathPolicy.NormalizeCacheRoot(cacheDirectory);
         _adapterVersion = adapterVersion;
         _schemaVersion = schemaVersion;
     }
@@ -49,6 +49,7 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
     {
         ArgumentNullException.ThrowIfNull(key);
         cancellationToken.ThrowIfCancellationRequested();
+        GhidraCachePathPolicy.ValidateCacheRoot(_cacheDirectory);
 
         var cachePath = GetCachePath(key);
         byte[] bytes;
@@ -107,6 +108,7 @@ public sealed class AnalysisCacheStore : IGhidraAnalysisCache
                 nameof(result));
         }
 
+        GhidraCachePathPolicy.ValidateCacheRoot(_cacheDirectory);
         var bytes = SerializeEntry(key, result);
         cancellationToken.ThrowIfCancellationRequested();
         if (bytes.Length > MaximumEntryBytes)

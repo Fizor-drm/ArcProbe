@@ -118,9 +118,27 @@ public sealed record AnalysisCacheKey
             return "{}";
         }
 
+        if (TryCanonicalizeJsonOptions(serialized, out var canonicalJson))
+        {
+            return canonicalJson;
+        }
+
+        if (TryCanonicalizeQueryOptions(serialized, out var canonicalQuery))
+        {
+            return canonicalQuery;
+        }
+
+        return serialized;
+    }
+
+    private static bool TryCanonicalizeJsonOptions(
+        string serialized,
+        out string canonicalOptions)
+    {
+        canonicalOptions = string.Empty;
         if (serialized[0] != '{')
         {
-            return serialized;
+            return false;
         }
 
         try
@@ -128,9 +146,7 @@ public sealed record AnalysisCacheKey
             using var document = JsonDocument.Parse(serialized, DocumentOptions);
             if (document.RootElement.ValueKind != JsonValueKind.Object)
             {
-                throw new ArgumentException(
-                    "Request options must be a JSON object whose values are strings.",
-                    nameof(requestOptions));
+                return false;
             }
 
             var sortedOptions = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -138,35 +154,70 @@ public sealed record AnalysisCacheKey
             {
                 if (string.IsNullOrWhiteSpace(property.Name))
                 {
-                    throw new ArgumentException(
-                        "Request option names cannot be empty.",
-                        nameof(requestOptions));
+                    return false;
                 }
 
                 if (property.Value.ValueKind != JsonValueKind.String)
                 {
-                    throw new ArgumentException(
-                        "Request option values must be strings.",
-                        nameof(requestOptions));
+                    return false;
                 }
 
                 if (!sortedOptions.TryAdd(property.Name, property.Value.GetString() ?? string.Empty))
                 {
-                    throw new ArgumentException(
-                        $"Request options contain duplicate key '{property.Name}'.",
-                        nameof(requestOptions));
+                    return false;
                 }
             }
 
-            return SerializeRequestOptions(sortedOptions);
+            canonicalOptions = SerializeRequestOptions(sortedOptions);
+            return true;
         }
-        catch (JsonException exception)
+        catch (JsonException)
         {
-            throw new ArgumentException(
-                "Request options must be valid JSON.",
-                nameof(requestOptions),
-                exception);
+            return false;
         }
+    }
+
+    private static bool TryCanonicalizeQueryOptions(
+        string serialized,
+        out string canonicalOptions)
+    {
+        canonicalOptions = string.Empty;
+        if (serialized.IndexOf('=') < 0)
+        {
+            return false;
+        }
+
+        var sortedOptions = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var segment in serialized.Split('&'))
+        {
+            if (segment.Length == 0)
+            {
+                return false;
+            }
+
+            var separator = segment.IndexOf('=');
+            if (separator <= 0)
+            {
+                return false;
+            }
+
+            var key = segment[..separator].Trim();
+            var value = segment[(separator + 1)..].Trim();
+            if (!IsQueryOptionName(key) || !sortedOptions.TryAdd(key, value))
+            {
+                return false;
+            }
+        }
+
+        canonicalOptions = SerializeRequestOptions(sortedOptions);
+        return true;
+    }
+
+    private static bool IsQueryOptionName(string value)
+    {
+        return value.Length > 0 && value.All(character =>
+            char.IsAsciiLetterOrDigit(character) ||
+            character is '_' or '-' or '.');
     }
 
     private static string SerializeRequestOptions(

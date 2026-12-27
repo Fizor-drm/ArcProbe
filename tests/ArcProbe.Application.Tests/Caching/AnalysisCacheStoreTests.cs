@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using ArcProbe.Adapters.Ghidra;
 using ArcProbe.Adapters.Processes;
@@ -83,6 +84,48 @@ public sealed class AnalysisCacheStoreTests : IDisposable
                 "12.2",
                 SymbolsHash,
                 "decompiler=normal").CacheFileName);
+        var queryFirst = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            "b=2&a=1");
+        var querySecond = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            "a=1&b=2");
+        var queryDictionary = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            new Dictionary<string, string>
+            {
+                ["b"] = "2",
+                ["a"] = "1",
+            });
+        Assert.Equal(queryFirst, querySecond);
+        Assert.Equal(queryFirst, queryDictionary);
+        Assert.Equal(queryFirst.CacheFileName, querySecond.CacheFileName);
+        Assert.Equal(queryFirst.CacheFileName, queryDictionary.CacheFileName);
+
+        var opaque = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            "  opaque://token?x=1&flag  ");
+        Assert.Equal("opaque://token?x=1&flag", opaque.RequestOptions);
+        Assert.NotEqual(queryFirst.CacheFileName, opaque.CacheFileName);
+        var invalidJson = new AnalysisCacheKey(
+            InputSha256,
+            TargetAddress,
+            "12.2",
+            SymbolsHash,
+            "  {not-json  ");
+        Assert.Equal("{not-json", invalidJson.RequestOptions);
         const string optionsJson = "{\"analysis\":\"aggressive\",\"decompiler\":\"normal\"}";
         var expected =
             $$"""{"inputSha256":"{{InputSha256}}","virtualAddress":"0x004EBA0C","ghidraVersion":"12.2","symbolsHash":"{{SymbolsHash}}","requestOptions":{{JsonSerializer.Serialize(optionsJson)}}}""";
@@ -247,6 +290,37 @@ public sealed class AnalysisCacheStoreTests : IDisposable
         Assert.False(Directory.Exists(cacheDirectory));
     }
 
+    [Fact]
+    public async Task PutAsync_RejectsReparsePointCacheRootBeforeWriting()
+    {
+        var targetDirectory = Path.Combine(_directory, "target");
+        var linkedCacheRoot = Path.Combine(_directory, "cache-link");
+        Directory.CreateDirectory(targetDirectory);
+        var sentinelPath = Path.Combine(targetDirectory, "sentinel.txt");
+        await File.WriteAllTextAsync(sentinelPath, "unchanged");
+
+        try
+        {
+            Assert.True(
+                TryCreateDirectoryLink(linkedCacheRoot, targetDirectory),
+                "The filesystem must support a symbolic link or Windows junction for this safety regression.");
+            var store = new AnalysisCacheStore(linkedCacheRoot);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => store.PutAsync(CreateKey(), CreateResult()));
+
+            Assert.Equal([sentinelPath], Directory.GetFiles(targetDirectory));
+            Assert.Equal("unchanged", await File.ReadAllTextAsync(sentinelPath));
+        }
+        finally
+        {
+            if (Directory.Exists(linkedCacheRoot))
+            {
+                Directory.Delete(linkedCacheRoot);
+            }
+        }
+    }
+
     public void Dispose()
     {
         if (Directory.Exists(_directory))
@@ -277,6 +351,60 @@ public sealed class AnalysisCacheStoreTests : IDisposable
 
     private static ProcessResult CreateSuccess(string output) =>
         new(0, output, string.Empty, TimeSpan.FromMilliseconds(10), timedOut: false);
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            startInfo.ArgumentList.Add("/d");
+            startInfo.ArgumentList.Add("/c");
+            startInfo.ArgumentList.Add("mklink");
+            startInfo.ArgumentList.Add("/J");
+            startInfo.ArgumentList.Add(linkPath);
+            startInfo.ArgumentList.Add(targetPath);
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return false;
+            }
+
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+                return false;
+            }
+
+            return process.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
 
     private sealed class FakeExternalProcessRunner(IEnumerable<ProcessResult> results) : IExternalProcessRunner
     {

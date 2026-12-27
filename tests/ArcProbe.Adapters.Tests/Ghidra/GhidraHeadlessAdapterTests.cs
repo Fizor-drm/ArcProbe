@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using ArcProbe.Adapters.Ghidra;
 using ArcProbe.Adapters.Processes;
 using ArcProbe.Domain.Diagnostics;
@@ -238,6 +239,93 @@ public sealed class GhidraHeadlessAdapterTests
     }
 
     [Fact]
+    public async Task DecompileAsync_AllowsProjectLocationEqualToCacheRoot()
+    {
+        var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
+        var adapter = new GhidraHeadlessAdapter(
+            "analyzeHeadless.bat",
+            runner,
+            cacheDirectory: CacheDirectory);
+        var request = CreateRequest(projectDirectory: CacheDirectory);
+
+        var result = await adapter.DecompileAsync(request);
+
+        Assert.Equal(TargetAddress, result.Address);
+        var specification = Assert.Single(runner.Specifications);
+        Assert.Equal(CacheDirectory, specification.Arguments[0]);
+    }
+
+    [Fact]
+    public async Task DecompileAsync_RejectsReparsePointCacheRootWithoutTouchingTarget()
+    {
+        var testRoot = Path.Combine(
+            Path.GetTempPath(),
+            "ArcProbe.Adapters.Tests",
+            Guid.NewGuid().ToString("N"));
+        var targetDirectory = Path.Combine(testRoot, "target");
+        var linkedCacheRoot = Path.Combine(testRoot, "cache-link");
+        Directory.CreateDirectory(targetDirectory);
+        var sentinelPath = Path.Combine(targetDirectory, "sentinel.txt");
+        await File.WriteAllTextAsync(sentinelPath, "unchanged");
+        try
+        {
+            Assert.True(
+                TryCreateDirectoryLink(linkedCacheRoot, targetDirectory),
+                "The filesystem must support a symbolic link or Windows junction for this safety regression.");
+            var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
+            var adapter = new GhidraHeadlessAdapter(
+                "analyzeHeadless.bat",
+                runner,
+                cacheDirectory: linkedCacheRoot);
+            var request = CreateRequest(
+                projectDirectory: Path.Combine(linkedCacheRoot, "ghidra-project"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => adapter.DecompileAsync(request));
+            Assert.Throws<InvalidOperationException>(
+                () => GhidraCachePathPolicy.ValidateCacheRoot(linkedCacheRoot));
+            Assert.Empty(runner.Specifications);
+            Assert.False(Directory.Exists(Path.Combine(targetDirectory, "ghidra-project")));
+            Assert.Equal("unchanged", await File.ReadAllTextAsync(sentinelPath));
+
+            var regularCacheRoot = Path.Combine(testRoot, "regular-cache");
+            var linkedDescendant = Path.Combine(regularCacheRoot, "linked-descendant");
+            Directory.CreateDirectory(regularCacheRoot);
+            Assert.True(TryCreateDirectoryLink(linkedDescendant, targetDirectory));
+            var descendantAdapter = new GhidraHeadlessAdapter(
+                "analyzeHeadless.bat",
+                runner,
+                cacheDirectory: regularCacheRoot);
+            var descendantRequest = CreateRequest(
+                projectDirectory: Path.Combine(linkedDescendant, "ghidra-project"));
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => descendantAdapter.DecompileAsync(descendantRequest));
+            Assert.Empty(runner.Specifications);
+
+            var linkedAncestor = Path.Combine(testRoot, "linked-ancestor");
+            Assert.True(TryCreateDirectoryLink(linkedAncestor, targetDirectory));
+            var ancestorCacheRoot = Path.Combine(linkedAncestor, "cache");
+            var ancestorAdapter = new GhidraHeadlessAdapter(
+                "analyzeHeadless.bat",
+                runner,
+                cacheDirectory: ancestorCacheRoot);
+            var ancestorRequest = CreateRequest(projectDirectory: ancestorCacheRoot);
+
+            await Assert.ThrowsAsync<InvalidOperationException>(
+                () => ancestorAdapter.DecompileAsync(ancestorRequest));
+            Assert.Empty(runner.Specifications);
+
+            Assert.False(Directory.Exists(Path.Combine(targetDirectory, "cache")));
+            Assert.Equal("unchanged", await File.ReadAllTextAsync(sentinelPath));
+        }
+        finally
+        {
+            Directory.Delete(testRoot, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task DecompileAsync_RejectsMissingCacheDirectoryBeforeInvocation()
     {
         var runner = new FakeExternalProcessRunner([CreateSuccess(GhidraJson)]);
@@ -309,6 +397,60 @@ public sealed class GhidraHeadlessAdapterTests
 
     private static ProcessResult CreateSuccess(string output) =>
         new(0, output, string.Empty, TimeSpan.FromMilliseconds(12), timedOut: false);
+
+    private static bool TryCreateDirectoryLink(string linkPath, string targetPath)
+    {
+        try
+        {
+            Directory.CreateSymbolicLink(linkPath, targetPath);
+            return true;
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or PlatformNotSupportedException)
+        {
+            if (!OperatingSystem.IsWindows())
+            {
+                return false;
+            }
+        }
+
+        try
+        {
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = "cmd.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            startInfo.ArgumentList.Add("/d");
+            startInfo.ArgumentList.Add("/c");
+            startInfo.ArgumentList.Add("mklink");
+            startInfo.ArgumentList.Add("/J");
+            startInfo.ArgumentList.Add(linkPath);
+            startInfo.ArgumentList.Add(targetPath);
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return false;
+            }
+
+            if (!process.WaitForExit(5000))
+            {
+                process.Kill(entireProcessTree: true);
+                process.WaitForExit(5000);
+                return false;
+            }
+
+            return process.ExitCode == 0 && Directory.Exists(linkPath);
+        }
+        catch (Exception exception) when (
+            exception is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
 
     private static GhidraResult CreateResult() =>
         new(
