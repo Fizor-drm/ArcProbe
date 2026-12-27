@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using ArcProbe.Application.Composition;
 using ArcProbe.Application.Mcp;
 using ArcProbe.Application.Tests.UseCases;
@@ -93,7 +94,7 @@ public sealed class ArcProbeToolFacadeTests
         var response = await fixture.Facade.InvokeAsync(
             Request(
                 "arcprobe_lint_archive",
-                "{\"targetPath\":\"virtual/cfg.bin\",\"scope\":\"archive\"}"),
+                "{\"targetPath\":\"virtual/cfg.bin\"}"),
             CancellationToken.None);
 
         Assert.False(response.IsError);
@@ -101,6 +102,98 @@ public sealed class ArcProbeToolFacadeTests
         Assert.Equal(1, fixture.Loader.CallCount);
         Assert.Equal(1, fixture.Inspector.CallCount);
         Assert.Equal("synthetic.profile.json", fixture.Loader.ProfilePaths.Single());
+    }
+
+    [Fact]
+    public async Task LintSchemaOmitsUnsupportedScopeAndFacadeRejectsIt()
+    {
+        var fixture = CreateFixture();
+        var descriptor = Assert.Single(
+            fixture.Facade.Tools,
+            tool => tool.Name == "arcprobe_lint_archive");
+
+        Assert.False(descriptor.InputSchema
+            .GetProperty("properties")
+            .TryGetProperty("scope", out _));
+
+        var response = await fixture.Facade.InvokeAsync(
+            Request(
+                "arcprobe_lint_archive",
+                "{\"targetPath\":\"virtual/cfg.bin\",\"scope\":\"archive\"}"),
+            CancellationToken.None);
+
+        Assert.True(response.IsError);
+        Assert.Equal("INVALID_PARAMS", response.Error?.Code);
+        Assert.Equal("scope", response.Error?.Field);
+        Assert.Equal(0, fixture.Loader.CallCount);
+    }
+
+    [Theory]
+    [InlineData("0x0", true, 0L)]
+    [InlineData("0XfF", true, 255L)]
+    [InlineData("0xFFFFFFFF", true, 4294967295L)]
+    [InlineData("0", true, 0L)]
+    [InlineData("0000000001", true, 1L)]
+    [InlineData("4294967295", true, 4294967295L)]
+    [InlineData("", false, -1L)]
+    [InlineData(" 0x1", false, -1L)]
+    [InlineData("0x1 ", false, -1L)]
+    [InlineData("0x000000001", false, -1L)]
+    [InlineData("00000000001", false, -1L)]
+    [InlineData("4294967296", false, -1L)]
+    [InlineData("4295000000", false, -1L)]
+    [InlineData("4300000000", false, -1L)]
+    [InlineData("+1", false, -1L)]
+    [InlineData("-1", false, -1L)]
+    [InlineData("0x1G", false, -1L)]
+    public async Task AddressSchemaPatternAndFacadeParserAgreeAtBoundaries(
+        string value,
+        bool expectedValid,
+        long expectedAddress)
+    {
+        var fixture = CreateFixture();
+        var descriptor = Assert.Single(
+            fixture.Facade.Tools,
+            tool => tool.Name == "arcprobe_static_function");
+        var pattern = descriptor.InputSchema
+            .GetProperty("properties")
+            .GetProperty("virtualAddress")
+            .GetProperty("pattern")
+            .GetString();
+        Assert.NotNull(pattern);
+        Assert.Equal(
+            expectedValid,
+            Regex.IsMatch(value, pattern, RegexOptions.CultureInvariant));
+
+        var probePattern = fixture.Facade.Tools
+            .Single(tool => tool.Name == "arcprobe_gdb_oneshot_probe")
+            .InputSchema
+            .GetProperty("properties")
+            .GetProperty("virtualAddress")
+            .GetProperty("pattern")
+            .GetString();
+        Assert.Equal(pattern, probePattern);
+
+        var response = await fixture.Facade.InvokeAsync(
+            Request(
+                "arcprobe_static_function",
+                JsonSerializer.Serialize(new { virtualAddress = value })),
+            CancellationToken.None);
+
+        if (expectedValid)
+        {
+            Assert.False(response.IsError);
+            var request = Assert.Single(fixture.StaticAnalyzer.Requests);
+            Assert.Equal((uint)expectedAddress, request.VirtualAddress.ToUInt32());
+        }
+        else
+        {
+            Assert.True(response.IsError);
+            Assert.Equal("INVALID_PARAMS", response.Error?.Code);
+            Assert.Equal("virtualAddress", response.Error?.Field);
+            Assert.Empty(fixture.StaticAnalyzer.Requests);
+            Assert.Equal(0, fixture.Loader.CallCount);
+        }
     }
 
     [Fact]

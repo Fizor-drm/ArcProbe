@@ -23,6 +23,11 @@ public sealed class ArcProbeToolFacade
     private const string UiIconTraceToolName = "arcprobe_ui_icon_trace";
     private const string StaticFunctionToolName = "arcprobe_static_function";
     private const string GdbOneShotProbeToolName = "arcprobe_gdb_oneshot_probe";
+    private const string AddressPattern =
+        "^(?:0[xX][0-9A-Fa-f]{1,8}|0[0-9]{0,9}|[0-9]{1,9}|[1-3][0-9]{9}|" +
+        "4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|" +
+        "42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[0-1][0-9]{2}|" +
+        "42949672[0-8][0-9]|429496729[0-5])(?![\\s\\S])";
 
     private static readonly JsonSerializerOptions ResultSerializerOptions = CreateResultSerializerOptions();
 
@@ -257,8 +262,7 @@ public sealed class ArcProbeToolFacade
     private LintWorkspaceRequest ParseLintArchive(JsonElement arguments)
     {
         EnsureObject(arguments);
-        EnsureProperties(arguments, "targetPath", "ipsPath", "scope");
-        _ = ReadOptionalString(arguments, "scope");
+        EnsureProperties(arguments, "targetPath", "ipsPath");
         return new LintWorkspaceRequest(
             _profilePath,
             RequireString(arguments, "targetPath"),
@@ -399,31 +403,52 @@ public sealed class ArcProbeToolFacade
 
     private static Address3DS RequireAddress(JsonElement arguments, string field)
     {
-        var text = RequireString(arguments, field).Trim();
-        var parsed = text.StartsWith("0x", StringComparison.OrdinalIgnoreCase)
-            ? uint.TryParse(
-                text.AsSpan(2),
-                NumberStyles.AllowHexSpecifier,
-                CultureInfo.InvariantCulture,
-                out var hexadecimal)
-                ? hexadecimal
-                : (uint?)null
-            : uint.TryParse(
-                text,
-                NumberStyles.None,
-                CultureInfo.InvariantCulture,
-                out var decimalValue)
-                ? decimalValue
-                : null;
-        if (parsed is null)
+        var text = RequireString(arguments, field);
+        uint parsed;
+        if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
-            throw Invalid(
-                field,
-                $"The '{field}' field must be a UInt32 address in hexadecimal or decimal form.");
+            var digits = text.AsSpan(2);
+            if (digits.Length is < 1 or > 8 ||
+                !AreHexDigits(digits) ||
+                !uint.TryParse(
+                    digits,
+                    NumberStyles.AllowHexSpecifier,
+                    CultureInfo.InvariantCulture,
+                    out parsed))
+            {
+                throw InvalidAddress(field);
+            }
+
+            return Address3DS.FromUInt32(parsed);
         }
 
-        return Address3DS.FromUInt32(parsed.Value);
+        if (text.Length is < 1 or > 10 ||
+            !text.All(char.IsAsciiDigit) ||
+            !uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out parsed))
+        {
+            throw InvalidAddress(field);
+        }
+
+        return Address3DS.FromUInt32(parsed);
     }
+
+    private static bool AreHexDigits(ReadOnlySpan<char> value)
+    {
+        foreach (var character in value)
+        {
+            if (character is not (>= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F'))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static ToolInputException InvalidAddress(string field) =>
+        Invalid(
+            field,
+            $"The '{field}' field must be a UInt32 address in hexadecimal or decimal form.");
 
     private static McpToolResponse SerializeSuccess<T>(T result)
     {
@@ -478,11 +503,6 @@ public sealed class ArcProbeToolFacade
                           "type": "string",
                           "minLength": 1,
                           "description": "Optional IPS patch to apply in memory before linting."
-                        },
-                        "scope": {
-                          "type": "string",
-                          "minLength": 1,
-                          "description": "Optional caller scope for archive lint requests."
                         }
                       },
                       "required": ["targetPath"],
@@ -580,7 +600,7 @@ public sealed class ArcProbeToolFacade
             new McpToolDescriptor(
                 StaticFunctionToolName,
                 "Analyze a static function at a post-IPS virtual address.",
-                Schema(
+                AddressSchema(
                     """
                     {
                       "type": "object",
@@ -588,7 +608,7 @@ public sealed class ArcProbeToolFacade
                         "virtualAddress": {
                           "type": "string",
                           "minLength": 1,
-                          "pattern": "^(0[xX][0-9A-Fa-f]{1,8}|[0-9]{1,10})$",
+                          "pattern": "__ARCPROBE_ADDRESS_PATTERN__",
                           "description": "Virtual address in hexadecimal or decimal form."
                         },
                         "decompile": {
@@ -604,7 +624,7 @@ public sealed class ArcProbeToolFacade
             new McpToolDescriptor(
                 GdbOneShotProbeToolName,
                 "Capture one read-only GDB probe sequence and detach cleanly.",
-                Schema(
+                AddressSchema(
                     """
                     {
                       "type": "object",
@@ -612,7 +632,7 @@ public sealed class ArcProbeToolFacade
                         "virtualAddress": {
                           "type": "string",
                           "minLength": 1,
-                          "pattern": "^(0[xX][0-9A-Fa-f]{1,8}|[0-9]{1,10})$",
+                          "pattern": "__ARCPROBE_ADDRESS_PATTERN__",
                           "description": "Breakpoint virtual address in hexadecimal or decimal form."
                         },
                         "condition": {
@@ -648,6 +668,12 @@ public sealed class ArcProbeToolFacade
         using var document = JsonDocument.Parse(json);
         return document.RootElement.Clone();
     }
+
+    private static JsonElement AddressSchema(string json) =>
+        Schema(json.Replace(
+            "__ARCPROBE_ADDRESS_PATTERN__",
+            JsonEncodedText.Encode(AddressPattern).Value,
+            StringComparison.Ordinal));
 
     private static string RequireProfilePath(string profilePath)
     {
