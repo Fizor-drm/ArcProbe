@@ -4,11 +4,25 @@ namespace ArcProbe.Inspectors.Imgc;
 
 public enum ImgcPixelFormat : byte
 {
+    /// <summary>Bytes are ordered R, G, B, A.</summary>
     Rgba8888 = 1,
+
+    /// <summary>Bytes are ordered R, G, B and have no alpha channel.</summary>
     Rgb888 = 2,
+
+    /// <summary>A little-endian 16-bit RGB565 word with no alpha channel.</summary>
     Rgb565 = 3,
+
+    /// <summary>
+    /// A little-endian packed 16-bit word with R in bits 0-3, G in bits 4-7,
+    /// B in bits 8-11, and A in bits 12-15. Alpha is the high nibble of byte 1.
+    /// </summary>
     Rgba4444 = 4,
+
+    /// <summary>Bytes are ordered luminance, alpha.</summary>
     LuminanceAlpha88 = 5,
+
+    /// <summary>A single grayscale byte with no alpha channel.</summary>
     Grayscale8 = 6,
 }
 
@@ -87,6 +101,22 @@ public sealed record ImgcHeader
         ImgcPixelFormat.Rgba4444 or
         ImgcPixelFormat.LuminanceAlpha88;
 
+    public int AlphaByteOffset => PixelFormat switch
+    {
+        ImgcPixelFormat.Rgba8888 => 3,
+        ImgcPixelFormat.Rgba4444 => 1,
+        ImgcPixelFormat.LuminanceAlpha88 => 1,
+        _ => throw new InvalidOperationException("The IMGC pixel format has no alpha channel."),
+    };
+
+    public byte AlphaMask => PixelFormat switch
+    {
+        ImgcPixelFormat.Rgba8888 => 0xFF,
+        ImgcPixelFormat.Rgba4444 => 0xF0,
+        ImgcPixelFormat.LuminanceAlpha88 => 0xFF,
+        _ => throw new InvalidOperationException("The IMGC pixel format has no alpha channel."),
+    };
+
     public int GridColumns => GridLength(Width, TileWidth);
 
     public int GridRows => GridLength(Height, TileHeight);
@@ -134,7 +164,7 @@ public sealed record ImgcHeader
         }
 
         var payloadLength = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(28, 4));
-        return new ImgcHeader(
+        var header = new ImgcHeader(
             width,
             height,
             tileWidth,
@@ -142,6 +172,15 @@ public sealed record ImgcHeader
             pixelFormat,
             compression,
             payloadLength);
+        var gridCellCount = checked((ulong)header.GridColumns * (ulong)header.GridRows);
+        var minimumPayloadLength = checked(gridCellCount * sizeof(uint));
+        if (minimumPayloadLength > payloadLength)
+        {
+            throw new InvalidDataException(
+                $"The IMGC payload length {payloadLength} cannot contain {gridCellCount} cell record length fields.");
+        }
+
+        return header;
     }
 
     private static int ReadPositiveDimension(ReadOnlySpan<byte> bytes, string name)

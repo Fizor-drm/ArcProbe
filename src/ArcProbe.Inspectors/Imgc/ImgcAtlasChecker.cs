@@ -8,6 +8,7 @@ public sealed class ImgcAtlasChecker
     public const string DefaultVirtualUri = "imgc://stream";
     public const string OutOfRangeCellCode = "L5-IMGC-CELL-001";
     public const string TransparentCellCode = "L5-IMGC-EMPTY-001";
+    public const string StructuralCellCode = "L5-IMGC-STRUCT-001";
     public const string FormatDifferenceCode = "L5-IMGC-FORMAT-001";
     public const string CompressionDifferenceCode = "L5-IMGC-COMPRESSION-001";
     public const string ResolutionDifferenceCode = "L5-IMGC-RESOLUTION-001";
@@ -43,7 +44,7 @@ public sealed class ImgcAtlasChecker
             .Where(atlas.IsCellInside)
             .Distinct()
             .ToArray();
-        var sampledStatuses = await atlas.SampleCellsAsync(
+        var sampling = await atlas.SampleCellsAsync(
             source,
             validCells,
             cancellationToken);
@@ -55,9 +56,11 @@ public sealed class ImgcAtlasChecker
         {
             cancellationToken.ThrowIfCancellationRequested();
             var rectangle = atlas.GetCellRectangle(cell);
-            var status = sampledStatuses.TryGetValue(cell, out var sampledStatus)
+            var status = sampling.Statuses.TryGetValue(cell, out var sampledStatus)
                 ? sampledStatus
-                : ImgcCellStatus.OutOfRange;
+                : atlas.IsCellInside(cell)
+                    ? ImgcCellStatus.Malformed
+                    : ImgcCellStatus.OutOfRange;
             metadata.Add(new ImgcCellMetadata(cell, rectangle, status));
 
             if (status == ImgcCellStatus.OutOfRange)
@@ -71,6 +74,16 @@ public sealed class ImgcAtlasChecker
                     FormattableString.Invariant(
                         $"rectangle [{rectangle.Left},{rectangle.Top})-[{rectangle.Right},{rectangle.Bottom})"),
                     "Choose a cell whose complete tile fits inside the image dimensions."));
+            }
+            else if (status == ImgcCellStatus.Malformed)
+            {
+                diagnostics.Add(new Diagnostic(
+                    StructuralCellCode,
+                    DiagnosticSeverity.Error,
+                    CellLocation(virtualUri, cell),
+                    "complete cell record within the declared payload and stream bounds",
+                    sampling.Issue?.Actual ?? "cell record could not be sampled",
+                    "Restore the complete IMGC cell record or reduce its declared bounds."));
             }
             else if (status == ImgcCellStatus.Transparent)
             {
@@ -155,7 +168,14 @@ public sealed class ImgcInspectionResult
         Header = header;
         Cells = Array.AsReadOnly(cells.ToArray());
         CellMetadata = Cells;
-        Diagnostics = Array.AsReadOnly(diagnostics.ToArray());
+        Diagnostics = Array.AsReadOnly(diagnostics
+            .OrderBy(diagnostic => diagnostic.Code, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.Severity)
+            .ThenBy(diagnostic => diagnostic.Location, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.Expected, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.Actual, StringComparer.Ordinal)
+            .ThenBy(diagnostic => diagnostic.RemediationHint, StringComparer.Ordinal)
+            .ToArray());
     }
 
     public ImgcHeader Header { get; }

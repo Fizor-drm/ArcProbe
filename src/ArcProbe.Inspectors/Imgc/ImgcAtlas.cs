@@ -7,6 +7,7 @@ public enum ImgcCellStatus
     Valid,
     OutOfRange,
     Transparent,
+    Malformed,
 }
 
 public readonly record struct ImgcCellRectangle(
@@ -99,6 +100,12 @@ public sealed record ImgcCellMetadata
     public bool HasVisiblePixels => Status == ImgcCellStatus.Valid;
 }
 
+internal sealed record ImgcCellSamplingIssue(string Actual);
+
+internal sealed record ImgcCellSamplingResult(
+    IReadOnlyDictionary<CellCoordinate, ImgcCellStatus> Statuses,
+    ImgcCellSamplingIssue? Issue);
+
 public sealed class ImgcAtlas
 {
     private const int ReadBufferLength = 4096;
@@ -134,7 +141,7 @@ public sealed class ImgcAtlas
         return rectangle.Right <= Header.Width && rectangle.Bottom <= Header.Height;
     }
 
-    internal async Task<IReadOnlyDictionary<CellCoordinate, ImgcCellStatus>> SampleCellsAsync(
+    internal async Task<ImgcCellSamplingResult> SampleCellsAsync(
         Stream source,
         IReadOnlyList<CellCoordinate> validCells,
         CancellationToken cancellationToken)
@@ -152,56 +159,78 @@ public sealed class ImgcAtlas
 
         if (maximumBlockIndex < 0)
         {
-            return results;
+            return new ImgcCellSamplingResult(results, Issue: null);
         }
 
-        var minimumPayloadLength = checked((ulong)(maximumBlockIndex + 1) * sizeof(uint));
-        if (minimumPayloadLength > Header.PayloadLength)
+        var failureBlockIndex = 0L;
+        try
         {
-            throw new InvalidDataException(
-                "The IMGC payload is too short to contain the requested cell records.");
-        }
-
-        var payloadRemaining = (ulong)Header.PayloadLength;
-        var readBuffer = new byte[ReadBufferLength];
-        for (var blockIndex = 0L; blockIndex <= maximumBlockIndex; blockIndex++)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (payloadRemaining < sizeof(uint))
+            var minimumPayloadLength = checked((ulong)(maximumBlockIndex + 1) * sizeof(uint));
+            if (minimumPayloadLength > Header.PayloadLength)
             {
-                throw new InvalidDataException("The IMGC payload ended before a cell record length.");
-            }
-
-            await ReadExactlyAsync(source, readBuffer.AsMemory(0, sizeof(uint)), cancellationToken);
-            var encodedLength = (ulong)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
-                readBuffer.AsSpan(0, sizeof(uint)));
-            payloadRemaining -= sizeof(uint);
-            if (encodedLength > payloadRemaining)
-            {
+                failureBlockIndex = maximumBlockIndex;
                 throw new InvalidDataException(
-                    "An IMGC cell record extends beyond the declared payload length.");
+                    "The IMGC payload is too short to contain the requested cell records.");
             }
 
-            if (requestedBlocks.TryGetValue(blockIndex, out var coordinate))
+            var payloadRemaining = (ulong)Header.PayloadLength;
+            var readBuffer = new byte[ReadBufferLength];
+            for (var blockIndex = 0L; blockIndex <= maximumBlockIndex; blockIndex++)
             {
-                var hasVisiblePixel = await SampleCellRecordAsync(
-                    source,
-                    encodedLength,
-                    readBuffer,
-                    cancellationToken);
-                results.Add(
-                    coordinate,
-                    hasVisiblePixel ? ImgcCellStatus.Valid : ImgcCellStatus.Transparent);
-            }
-            else
-            {
-                await SkipAsync(source, encodedLength, readBuffer, cancellationToken);
+                failureBlockIndex = blockIndex;
+                cancellationToken.ThrowIfCancellationRequested();
+                if (payloadRemaining < sizeof(uint))
+                {
+                    throw new InvalidDataException("The IMGC payload ended before a cell record length.");
+                }
+
+                await ReadExactlyAsync(source, readBuffer.AsMemory(0, sizeof(uint)), cancellationToken);
+                var encodedLength = (ulong)System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(
+                    readBuffer.AsSpan(0, sizeof(uint)));
+                payloadRemaining -= sizeof(uint);
+                if (encodedLength > payloadRemaining)
+                {
+                    throw new InvalidDataException(
+                        "An IMGC cell record extends beyond the declared payload length.");
+                }
+
+                if (requestedBlocks.TryGetValue(blockIndex, out var coordinate))
+                {
+                    var hasVisiblePixel = await SampleCellRecordAsync(
+                        source,
+                        encodedLength,
+                        readBuffer,
+                        cancellationToken);
+                    results.Add(
+                        coordinate,
+                        hasVisiblePixel ? ImgcCellStatus.Valid : ImgcCellStatus.Transparent);
+                }
+                else
+                {
+                    await SkipAsync(source, encodedLength, readBuffer, cancellationToken);
+                }
+
+                payloadRemaining -= encodedLength;
             }
 
-            payloadRemaining -= encodedLength;
+            return new ImgcCellSamplingResult(results, Issue: null);
         }
-
-        return results;
+        catch (InvalidDataException)
+        {
+            return MarkMalformed(
+                results,
+                requestedBlocks,
+                failureBlockIndex,
+                "cell record is truncated or inconsistent with its declared bounds");
+        }
+        catch (OverflowException)
+        {
+            return MarkMalformed(
+                results,
+                requestedBlocks,
+                failureBlockIndex,
+                "cell record arithmetic exceeds the supported bounds");
+        }
     }
 
     private async Task<bool> SampleCellRecordAsync(
@@ -331,16 +360,28 @@ public sealed class ImgcAtlas
 
     private bool HasVisibleAlpha(byte[] pixel) => HasVisibleAlpha(pixel, 0);
 
-    private bool HasVisibleAlpha(byte[] pixel, int offset) => Header.PixelFormat switch
+    private bool HasVisibleAlpha(byte[] pixel, int offset) =>
+        !Header.HasAlpha ||
+        (pixel[checked(offset + Header.AlphaByteOffset)] & Header.AlphaMask) != 0;
+
+    private static ImgcCellSamplingResult MarkMalformed(
+        Dictionary<CellCoordinate, ImgcCellStatus> results,
+        IReadOnlyDictionary<long, CellCoordinate> requestedBlocks,
+        long failureBlockIndex,
+        string actual)
     {
-        ImgcPixelFormat.Rgba8888 => pixel[checked(offset + 3)] != 0,
-        ImgcPixelFormat.Rgba4444 => (pixel[checked(offset + 1)] & 0xF0) != 0,
-        ImgcPixelFormat.LuminanceAlpha88 => pixel[checked(offset + 1)] != 0,
-        ImgcPixelFormat.Rgb888 or
-            ImgcPixelFormat.Rgb565 or
-            ImgcPixelFormat.Grayscale8 => true,
-        _ => throw new InvalidDataException("The IMGC pixel format is unsupported."),
-    };
+        foreach (var requestedBlock in requestedBlocks)
+        {
+            if (requestedBlock.Key >= failureBlockIndex)
+            {
+                results[requestedBlock.Value] = ImgcCellStatus.Malformed;
+            }
+        }
+
+        return new ImgcCellSamplingResult(
+            results,
+            new ImgcCellSamplingIssue(actual));
+    }
 
     private static async Task SkipAsync(
         Stream source,

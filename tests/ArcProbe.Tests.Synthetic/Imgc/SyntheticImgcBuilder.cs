@@ -4,11 +4,25 @@ namespace ArcProbe.Tests.Synthetic.Imgc;
 
 public enum SyntheticImgcPixelFormat : byte
 {
+    /// <summary>Bytes are ordered R, G, B, A.</summary>
     Rgba8888 = 1,
+
+    /// <summary>Bytes are ordered R, G, B and have no alpha channel.</summary>
     Rgb888 = 2,
+
+    /// <summary>A little-endian 16-bit RGB565 word with no alpha channel.</summary>
     Rgb565 = 3,
+
+    /// <summary>
+    /// A little-endian packed 16-bit word with R in bits 0-3, G in bits 4-7,
+    /// B in bits 8-11, and A in bits 12-15. Alpha is the high nibble of byte 1.
+    /// </summary>
     Rgba4444 = 4,
+
+    /// <summary>Bytes are ordered luminance, alpha.</summary>
     LuminanceAlpha88 = 5,
+
+    /// <summary>A single grayscale byte with no alpha channel.</summary>
     Grayscale8 = 6,
 }
 
