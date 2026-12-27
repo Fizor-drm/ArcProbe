@@ -56,29 +56,29 @@ public sealed class UiXrefIndexerTests
                 uv: new UvRectangle(0.1f, 0.2f, 0.8f, 0.9f)),
         };
         var snapshot = new UiXrefIndexer().Index(references);
+        Assert.DoesNotContain(snapshot.Edges, edge => edge.Relation == XrefRelations.ControlsUiLayout);
 
         await fixture.IndexAsync(snapshot);
         var result = await fixture.Service.QueryAsync(
             new XrefQuery("face_icon.xi", "FaceIconCell"),
-            [XrefRelations.ReferencesTexture, XrefRelations.ControlsUiLayout],
+            [XrefRelations.ReferencesTexture],
             CancellationToken.None);
 
         Assert.Equal(
             ["synthetic://ui/a-layout.xa", "synthetic://ui/z-layout.xa"],
             result.Nodes.Where(node => node.Kind == "UiLayout").Select(node => node.SourceUri));
         Assert.Equal(2, result.Edges.Count(edge => edge.Relation == XrefRelations.ReferencesTexture));
-        Assert.Equal(2, result.Edges.Count(edge => edge.Relation == XrefRelations.ControlsUiLayout));
-        var controlsEdge = Assert.Single(
+        var referenceEdge = Assert.Single(
             result.Edges,
-            edge => edge.Relation == XrefRelations.ControlsUiLayout &&
+            edge => edge.Relation == XrefRelations.ReferencesTexture &&
                 edge.SourceId == "ui-layout:synthetic://ui/a-layout.xa");
-        Assert.Equal("face-icon-cell:face_icon.xi", controlsEdge.TargetId);
-        using var controlsMetadata = JsonDocument.Parse(controlsEdge.ArgumentsJson);
-        Assert.Equal(3, controlsMetadata.RootElement.GetProperty("slotIndex").GetInt32());
-        Assert.Equal(0.1f, controlsMetadata.RootElement.GetProperty("uvMinU").GetSingle());
-        Assert.Equal(0.2f, controlsMetadata.RootElement.GetProperty("uvMinV").GetSingle());
-        Assert.Equal(0.8f, controlsMetadata.RootElement.GetProperty("uvMaxU").GetSingle());
-        Assert.Equal(0.9f, controlsMetadata.RootElement.GetProperty("uvMaxV").GetSingle());
+        Assert.Equal("face-icon-cell:face_icon.xi", referenceEdge.TargetId);
+        using var referenceMetadata = JsonDocument.Parse(referenceEdge.ArgumentsJson);
+        Assert.Equal(3, referenceMetadata.RootElement.GetProperty("slotIndex").GetInt32());
+        Assert.Equal(0.1f, referenceMetadata.RootElement.GetProperty("uvMinU").GetSingle());
+        Assert.Equal(0.2f, referenceMetadata.RootElement.GetProperty("uvMinV").GetSingle());
+        Assert.Equal(0.8f, referenceMetadata.RootElement.GetProperty("uvMaxU").GetSingle());
+        Assert.Equal(0.9f, referenceMetadata.RootElement.GetProperty("uvMaxV").GetSingle());
     }
 
     private static UiLayoutReference Reference(

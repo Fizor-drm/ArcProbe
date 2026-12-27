@@ -49,11 +49,10 @@ public sealed class XqXrefIndexerTests
         Assert.Equal(20, metadata.RootElement.GetProperty("cellX").GetInt32());
         Assert.Equal(20, metadata.RootElement.GetProperty("cellY").GetInt32());
 
-        var uiControlsEdge = Assert.Single(
+        Assert.DoesNotContain(
             result.Edges,
             edge => edge.Relation == XrefRelations.ControlsUiLayout &&
                 edge.SourceId == string.Concat("ui-layout:", layoutUri));
-        Assert.Equal("face-icon-cell:face_icon.xi", uiControlsEdge.TargetId);
         var scriptControlsEdge = Assert.Single(
             result.Edges,
             edge => edge.Relation == XrefRelations.ControlsUiLayout &&

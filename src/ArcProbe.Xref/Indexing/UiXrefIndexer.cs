@@ -6,7 +6,6 @@ namespace ArcProbe.Xref.Indexing;
 
 public sealed class UiXrefIndexer
 {
-    public const string ControlsUiLayout = XrefRelations.ControlsUiLayout;
     public const string ReferencesTexture = XrefRelations.ReferencesTexture;
 
     public XrefSnapshot Index(
@@ -43,11 +42,6 @@ public sealed class UiXrefIndexer
                 layoutId,
                 cellId,
                 ReferencesTexture,
-                metadata));
-            edges.Add(new XrefEdge(
-                layoutId,
-                cellId,
-                ControlsUiLayout,
                 metadata));
         }
 
