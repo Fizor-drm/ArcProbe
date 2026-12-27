@@ -40,6 +40,7 @@ public sealed class LintWorkspaceUseCase
         ArgumentException.ThrowIfNullOrWhiteSpace(request.ProfilePath);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.TargetPath);
         ArgumentNullException.ThrowIfNull(baseVfs);
+        var scope = NormalizeScope(request.Scope);
 
         var stopwatch = Stopwatch.StartNew();
         WorkspaceContext workspace;
@@ -59,6 +60,7 @@ public sealed class LintWorkspaceUseCase
             workspace,
             baseVfs,
             request,
+            scope,
             stopwatch,
             cancellationToken);
     }
@@ -116,6 +118,7 @@ public sealed class LintWorkspaceUseCase
         WorkspaceContext workspace,
         IReadOnlyVfs baseVfs,
         LintWorkspaceRequest request,
+        string scope,
         Stopwatch stopwatch,
         CancellationToken cancellationToken)
     {
@@ -123,7 +126,11 @@ public sealed class LintWorkspaceUseCase
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var target = await ResolveTargetAsync(request.TargetPath, baseVfs, cancellationToken);
+            var target = await ResolveTargetAsync(
+                request.TargetPath,
+                baseVfs,
+                scope,
+                cancellationToken);
             var ipsPath = request.IpsPath ?? workspace.Profile.Paths.ModCodeIpsPath;
             var overlay = await WorkspaceIpsOverlay.CreateAsync(
                 target.Vfs,
@@ -212,11 +219,14 @@ public sealed class LintWorkspaceUseCase
     private static async Task<ResolvedLintTarget> ResolveTargetAsync(
         string targetPath,
         IReadOnlyVfs baseVfs,
+        string scope,
         CancellationToken cancellationToken)
     {
         if (!File.Exists(targetPath))
         {
-            return new ResolvedLintTarget(baseVfs, [targetPath]);
+            return new ResolvedLintTarget(
+                baseVfs,
+                SelectExplicitTarget(targetPath, scope));
         }
 
         var bytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
@@ -225,7 +235,9 @@ public sealed class LintWorkspaceUseCase
             IArchiveDirectory archive = bytes.AsSpan(0, 4).SequenceEqual("XPCK"u8)
                 ? new XpckVfsReader(bytes)
                 : new Arc0VfsReader(bytes);
-            return new ResolvedLintTarget(archive, SelectArchivePaths(archive.VirtualPaths));
+            return new ResolvedLintTarget(
+                archive,
+                SelectArchivePaths(archive.VirtualPaths, scope));
         }
 
         var virtualPath = Path.GetFileName(targetPath);
@@ -239,23 +251,57 @@ public sealed class LintWorkspaceUseCase
             {
                 [virtualPath] = bytes,
             }),
-            [virtualPath]);
+            SelectExplicitTarget(virtualPath, scope));
     }
 
-    private static IReadOnlyList<string> SelectArchivePaths(IReadOnlyList<string> paths)
+    private static IReadOnlyList<string> SelectArchivePaths(
+        IReadOnlyList<string> paths,
+        string scope)
     {
-        var cfgBinPaths = paths
-            .Where(path => Path.GetFileName(path).EndsWith("cfg.bin", StringComparison.OrdinalIgnoreCase))
+        var orderedPaths = paths
             .OrderBy(path => path, StringComparer.Ordinal)
             .ToArray();
-        if (cfgBinPaths.Length > 0)
+        if (scope == LintWorkspaceRequest.AllScope)
+        {
+            return Array.AsReadOnly(orderedPaths);
+        }
+
+        var cfgBinPaths = orderedPaths
+            .Where(path => Path.GetFileName(path).EndsWith("cfg.bin", StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        if (scope == LintWorkspaceRequest.CfgScope || cfgBinPaths.Length > 0)
         {
             return Array.AsReadOnly(cfgBinPaths);
         }
 
-        return paths.Count == 1
-            ? Array.AsReadOnly([paths[0]])
+        return orderedPaths.Length == 1
+            ? Array.AsReadOnly([orderedPaths[0]])
             : Array.AsReadOnly(Array.Empty<string>());
+    }
+
+    private static IReadOnlyList<string> SelectExplicitTarget(
+        string virtualPath,
+        string scope)
+    {
+        if (scope == LintWorkspaceRequest.CfgScope &&
+            !Path.GetFileName(virtualPath).EndsWith("cfg.bin", StringComparison.OrdinalIgnoreCase))
+        {
+            return Array.AsReadOnly(Array.Empty<string>());
+        }
+
+        return Array.AsReadOnly([virtualPath]);
+    }
+
+    private static string NormalizeScope(string? scope)
+    {
+        if (!LintWorkspaceRequest.IsSupportedScope(scope))
+        {
+            throw new ArgumentException(
+                $"Unsupported lint scope '{scope}'. Use auto, cfg, or all.",
+                nameof(scope));
+        }
+
+        return scope ?? LintWorkspaceRequest.AutoScope;
     }
 
     private static bool IsArchive(ReadOnlySpan<byte> bytes) =>

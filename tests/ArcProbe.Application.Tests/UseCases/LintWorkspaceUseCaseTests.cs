@@ -4,6 +4,7 @@ using ArcProbe.Application.Workspace;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.Tests.Synthetic.Archives;
 
 namespace ArcProbe.Application.Tests.UseCases;
 
@@ -108,6 +109,92 @@ public sealed class LintWorkspaceUseCaseTests
         var diagnostic = Assert.Single(result.Diagnostics);
         Assert.Equal("L5-CANCEL-001", diagnostic.Code);
         Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+    }
+
+    [Theory]
+    [InlineData(null, "data/a.cfg.bin|other/c.cfg.bin")]
+    [InlineData("auto", "data/a.cfg.bin|other/c.cfg.bin")]
+    [InlineData("cfg", "data/a.cfg.bin|other/c.cfg.bin")]
+    [InlineData("all", "data/a.cfg.bin|data/b.bin|other/c.cfg.bin")]
+    public async Task ExecuteRequestScopeSelectsArchiveTargets(
+        string? scope,
+        string expectedPaths)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new SyntheticArc0Builder()
+            .AddFile("data/a.cfg.bin", [0x01])
+            .AddFile("data/b.bin", [0x02])
+            .AddFile("other/c.cfg.bin", [0x03])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: scope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal(
+                expectedPaths.Split('|'),
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("cfg", false)]
+    [InlineData("all", true)]
+    public async Task ExecuteRequestScopeAppliesToExplicitTarget(
+        string scope,
+        bool expectedInspected)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var inspector = new RecordingInspector([]);
+        var useCase = new LintWorkspaceUseCase(
+            new FixtureWorkspaceLoader(workspace),
+            [inspector]);
+
+        await useCase.ExecuteAsync(
+            new LintWorkspaceRequest(
+                "synthetic.profile.json",
+                "virtual/readme.bin",
+                Scope: scope),
+            new FixtureVfs(),
+            CancellationToken.None);
+
+        Assert.Equal(expectedInspected ? 1 : 0, inspector.Contexts.Count);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ui")]
+    public async Task ExecuteRequestRejectsUnsupportedScopeBeforeLoading(string scope)
+    {
+        var useCase = new LintWorkspaceUseCase(
+            new FailingWorkspaceLoader(new InvalidOperationException("The loader must not run.")),
+            []);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => useCase.ExecuteAsync(
+            new LintWorkspaceRequest(
+                "synthetic.profile.json",
+                "virtual/cfg.bin",
+                Scope: scope),
+            new FixtureVfs(),
+            CancellationToken.None));
     }
 
     private static Diagnostic Diagnostic(string code, DiagnosticSeverity severity) =>

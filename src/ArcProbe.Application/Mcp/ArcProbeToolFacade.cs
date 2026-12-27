@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using ArcProbe.Application.Composition;
 using ArcProbe.Application.Requests;
 using ArcProbe.Application.UseCases;
@@ -24,11 +25,14 @@ public sealed class ArcProbeToolFacade
     private const string StaticFunctionToolName = "arcprobe_static_function";
     private const string GdbOneShotProbeToolName = "arcprobe_gdb_oneshot_probe";
     private const string AddressPattern =
-        "^(?:0[xX][0-9A-Fa-f]{1,8}|0[0-9]{0,9}|[0-9]{1,9}|[1-3][0-9]{9}|" +
-        "4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|" +
-        "42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[0-1][0-9]{2}|" +
-        "42949672[0-8][0-9]|429496729[0-5])(?![\\s\\S])";
+        @"^(?:0[xX][0-9A-Fa-f]{1,8}|0[0-9]{0,9}|[0-9]{1,9}|[1-3][0-9]{9}|" +
+        @"4[01][0-9]{8}|42[0-8][0-9]{7}|429[0-3][0-9]{6}|4294[0-8][0-9]{5}|" +
+        @"42949[0-5][0-9]{4}|429496[0-6][0-9]{3}|4294967[0-1][0-9]{2}|" +
+        @"42949672[0-8][0-9]|429496729[0-5])(?![\s\S])";
 
+    private static readonly Regex AddressRegex = new(
+        AddressPattern,
+        RegexOptions.CultureInvariant | RegexOptions.Compiled);
     private static readonly JsonSerializerOptions ResultSerializerOptions = CreateResultSerializerOptions();
 
     private readonly string _profilePath;
@@ -262,11 +266,20 @@ public sealed class ArcProbeToolFacade
     private LintWorkspaceRequest ParseLintArchive(JsonElement arguments)
     {
         EnsureObject(arguments);
-        EnsureProperties(arguments, "targetPath", "ipsPath");
+        EnsureProperties(arguments, "targetPath", "ipsPath", "scope");
+        var scope = ReadOptionalString(arguments, "scope");
+        if (!LintWorkspaceRequest.IsSupportedScope(scope))
+        {
+            throw Invalid(
+                "scope",
+                "The 'scope' field must be one of: auto, cfg, all.");
+        }
+
         return new LintWorkspaceRequest(
             _profilePath,
             RequireString(arguments, "targetPath"),
-            ReadOptionalString(arguments, "ipsPath"));
+            ReadOptionalString(arguments, "ipsPath"),
+            scope);
     }
 
     private static XrefQuery ParseXrefQuery(JsonElement arguments)
@@ -404,14 +417,16 @@ public sealed class ArcProbeToolFacade
     private static Address3DS RequireAddress(JsonElement arguments, string field)
     {
         var text = RequireString(arguments, field);
+        if (!AddressRegex.IsMatch(text))
+        {
+            throw InvalidAddress(field);
+        }
+
         uint parsed;
         if (text.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
-            var digits = text.AsSpan(2);
-            if (digits.Length is < 1 or > 8 ||
-                !AreHexDigits(digits) ||
-                !uint.TryParse(
-                    digits,
+            if (!uint.TryParse(
+                    text.AsSpan(2),
                     NumberStyles.AllowHexSpecifier,
                     CultureInfo.InvariantCulture,
                     out parsed))
@@ -422,27 +437,12 @@ public sealed class ArcProbeToolFacade
             return Address3DS.FromUInt32(parsed);
         }
 
-        if (text.Length is < 1 or > 10 ||
-            !text.All(char.IsAsciiDigit) ||
-            !uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out parsed))
+        if (!uint.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out parsed))
         {
             throw InvalidAddress(field);
         }
 
         return Address3DS.FromUInt32(parsed);
-    }
-
-    private static bool AreHexDigits(ReadOnlySpan<char> value)
-    {
-        foreach (var character in value)
-        {
-            if (character is not (>= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F'))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     private static ToolInputException InvalidAddress(string field) =>
@@ -503,6 +503,12 @@ public sealed class ArcProbeToolFacade
                           "type": "string",
                           "minLength": 1,
                           "description": "Optional IPS patch to apply in memory before linting."
+                        },
+                        "scope": {
+                          "type": "string",
+                          "enum": ["auto", "cfg", "all"],
+                          "default": "auto",
+                          "description": "Target selection scope: auto preserves existing resolution, cfg selects cfg.bin targets, and all expands archive targets to every virtual path."
                         }
                       },
                       "required": ["targetPath"],
@@ -670,10 +676,15 @@ public sealed class ArcProbeToolFacade
     }
 
     private static JsonElement AddressSchema(string json) =>
-        Schema(json.Replace(
-            "__ARCPROBE_ADDRESS_PATTERN__",
-            JsonEncodedText.Encode(AddressPattern).Value,
-            StringComparison.Ordinal));
+        SerializeSchemaWithAddressPattern(json);
+
+    private static JsonElement SerializeSchemaWithAddressPattern(string json)
+    {
+        var schema = JsonNode.Parse(json) ??
+            throw new InvalidOperationException("The address input schema cannot be empty.");
+        schema["properties"]!["virtualAddress"]!["pattern"] = AddressPattern;
+        return JsonSerializer.SerializeToElement(schema);
+    }
 
     private static string RequireProfilePath(string profilePath)
     {

@@ -105,21 +105,42 @@ public sealed class ArcProbeToolFacadeTests
     }
 
     [Fact]
-    public async Task LintSchemaOmitsUnsupportedScopeAndFacadeRejectsIt()
+    public async Task LintScopeIsPassedToApplicationTargetSelection()
+    {
+        var fixture = CreateFixture();
+
+        var response = await fixture.Facade.InvokeAsync(
+            Request(
+                "arcprobe_lint_archive",
+                "{\"targetPath\":\"virtual/readme.bin\",\"scope\":\"cfg\"}"),
+            CancellationToken.None);
+
+        Assert.False(response.IsError);
+        Assert.Equal(1, fixture.Loader.CallCount);
+        Assert.Equal(0, fixture.Inspector.CallCount);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ui")]
+    public async Task LintSchemaRejectsUnsupportedScopeWithInvalidParams(string scope)
     {
         var fixture = CreateFixture();
         var descriptor = Assert.Single(
             fixture.Facade.Tools,
             tool => tool.Name == "arcprobe_lint_archive");
 
-        Assert.False(descriptor.InputSchema
+        var scopeSchema = descriptor.InputSchema
             .GetProperty("properties")
-            .TryGetProperty("scope", out _));
+            .GetProperty("scope");
+        Assert.Equal(
+            ["auto", "cfg", "all"],
+            scopeSchema.GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
 
         var response = await fixture.Facade.InvokeAsync(
             Request(
                 "arcprobe_lint_archive",
-                "{\"targetPath\":\"virtual/cfg.bin\",\"scope\":\"archive\"}"),
+                JsonSerializer.Serialize(new { targetPath = "virtual/cfg.bin", scope })),
             CancellationToken.None);
 
         Assert.True(response.IsError);
@@ -131,13 +152,17 @@ public sealed class ArcProbeToolFacadeTests
     [Theory]
     [InlineData("0x0", true, 0L)]
     [InlineData("0XfF", true, 255L)]
+    [InlineData("0x00000000", true, 0L)]
     [InlineData("0xFFFFFFFF", true, 4294967295L)]
     [InlineData("0", true, 0L)]
     [InlineData("0000000001", true, 1L)]
     [InlineData("4294967295", true, 4294967295L)]
     [InlineData("", false, -1L)]
+    [InlineData("0x", false, -1L)]
     [InlineData(" 0x1", false, -1L)]
     [InlineData("0x1 ", false, -1L)]
+    [InlineData("0x1\n", false, -1L)]
+    [InlineData("1\n", false, -1L)]
     [InlineData("0x000000001", false, -1L)]
     [InlineData("00000000001", false, -1L)]
     [InlineData("4294967296", false, -1L)]
