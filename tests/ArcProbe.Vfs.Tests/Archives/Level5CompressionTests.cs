@@ -145,6 +145,17 @@ public sealed class Level5CompressionTests
     }
 
     [Fact]
+    public void DecodeHuffmanRejectsInvalidChildFlagsWhenSamePairIsReachedByAnotherPath()
+    {
+        var stream = Level5ArchiveFixtureBuilder.CreateStream(
+            3,
+            1,
+            [0x02, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80]);
+
+        AssertFailure(stream, 1, "Huffman tree child node is outside the encoded tree");
+    }
+
+    [Fact]
     public void DecodeHuffman4RejectsLeafOutsideSymbolRange()
     {
         var stream = Level5ArchiveFixtureBuilder.CreateStream(

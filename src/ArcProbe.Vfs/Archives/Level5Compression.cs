@@ -197,7 +197,7 @@ public static class Level5CompressionDecoder
     {
         var pending = new Stack<HuffmanNodeState>();
         pending.Push(new HuffmanNodeState(0, rootFlags, 0));
-        var visited = new bool[treeNodeCount];
+        var visited = new HashSet<HuffmanNodeKey>();
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -212,12 +212,10 @@ public static class Level5CompressionDecoder
                 throw Failure("Huffman tree contains a cycle or is too deep", HeaderLength);
             }
 
-            if (visited[node.Pair])
+            if (!visited.Add(new HuffmanNodeKey(node.Pair, node.Flags)))
             {
                 continue;
             }
-
-            visited[node.Pair] = true;
             for (var branch = 0; branch < 2; branch = checked(branch + 1))
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -383,6 +381,8 @@ public static class Level5CompressionDecoder
     }
 
     private readonly record struct HuffmanNodeState(int Pair, byte Flags, int Depth);
+
+    private readonly record struct HuffmanNodeKey(int Pair, byte Flags);
 
     private ref struct MsbBitReader
     {
