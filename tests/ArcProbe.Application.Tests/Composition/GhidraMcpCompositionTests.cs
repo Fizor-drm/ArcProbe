@@ -5,8 +5,10 @@ using ArcProbe.Application.Composition;
 using ArcProbe.Application.Mcp;
 using ArcProbe.Application.Workspace;
 using ArcProbe.Domain.Contracts;
+using ArcProbe.Tests.Synthetic.Archives;
 using ArcProbe.Tests.Synthetic.Ips;
 using ArcProbe.Tests.Synthetic.Profiles;
+using ArcProbe.Vfs.Archives;
 
 namespace ArcProbe.Application.Tests.Composition;
 
@@ -71,6 +73,52 @@ public sealed class GhidraMcpCompositionTests
                 Path.GetFullPath(cacheDirectory),
                 Path.GetFullPath(runner.GhidraSpecifications[0].Arguments[0]));
             Assert.Single(Directory.EnumerateFiles(cacheDirectory, "*.json"));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task McpStaticFunctionUsesProfileCodeFallbackForRizinAndGhidraAndPreservesCache()
+    {
+        var root = CreateTemporaryDirectory();
+        try
+        {
+            var profilePath = await WriteProfileAsync(
+                root,
+                ghidraExecutable: "synthetic-ghidra.bat",
+                modCodeIpsPath: null);
+            var profile = await new WorkspaceProfileLoader().LoadAsync(
+                profilePath,
+                CancellationToken.None);
+            var fallbackBytes = new byte[] { 0x11, 0x22, 0x33, 0x44 };
+            await File.WriteAllBytesAsync(profile.Paths.VanillaCodeBinPath, fallbackBytes);
+            await File.WriteAllBytesAsync(
+                profile.Paths.VanillaFaPath,
+                new SyntheticArc0Builder()
+                    .AddFile("data/menu.xa", [0x01, 0x02, 0x03])
+                    .Build());
+            var runner = new CompositionProcessRunner();
+            var services = ApplicationServices.CreateProductionWithRizin(
+                profile,
+                new ArchiveFileVfs(profile.Paths.VanillaFaPath),
+                runner);
+            var facade = new ArcProbeToolFacade(services, profilePath);
+            var request = CreateStaticRequest();
+
+            var first = await facade.InvokeAsync(request, CancellationToken.None);
+            var second = await facade.InvokeAsync(request, CancellationToken.None);
+
+            Assert.False(first.IsError);
+            Assert.False(second.IsError);
+            Assert.Equal(2, runner.RizinSpecifications.Count);
+            Assert.Single(runner.GhidraSpecifications);
+            Assert.Equal(fallbackBytes, runner.RizinInputBytes);
+            Assert.Equal(fallbackBytes, runner.GhidraInputBytes);
+            Assert.Equal(fallbackBytes, await File.ReadAllBytesAsync(profile.Paths.VanillaCodeBinPath));
+            Assert.Single(Directory.EnumerateFiles(profile.Paths.CacheDir, "*.json"));
         }
         finally
         {
@@ -223,6 +271,8 @@ public sealed class GhidraMcpCompositionTests
 
         public byte[]? GhidraInputBytes { get; private set; }
 
+        public byte[]? RizinInputBytes { get; private set; }
+
         public string? GhidraBinaryPath { get; private set; }
 
         public async Task<ProcessResult> RunAsync(
@@ -244,6 +294,11 @@ public sealed class GhidraMcpCompositionTests
 
             Assert.Equal("synthetic-rizin.exe", specification.ExecutablePath);
             RizinSpecifications.Add(specification);
+            var inputPath = Path.Combine(
+                specification.WorkingDirectory
+                    ?? throw new InvalidOperationException("Rizin requires a working directory."),
+                specification.Arguments[^1]);
+            RizinInputBytes = await File.ReadAllBytesAsync(inputPath, cancellationToken);
             return Success(RizinJson);
         }
 

@@ -12,6 +12,31 @@ public static class Level5CompressionDecoder
         int maximumOutputBytes,
         CancellationToken cancellationToken)
     {
+        return DecodeCore(
+            stream,
+            maximumOutputBytes,
+            allowTrailingBytes: false,
+            cancellationToken).Bytes;
+    }
+
+    internal static Level5DecodedStream DecodeWithUsage(
+        ReadOnlySpan<byte> stream,
+        int maximumOutputBytes,
+        CancellationToken cancellationToken)
+    {
+        return DecodeCore(
+            stream,
+            maximumOutputBytes,
+            allowTrailingBytes: true,
+            cancellationToken);
+    }
+
+    private static Level5DecodedStream DecodeCore(
+        ReadOnlySpan<byte> stream,
+        int maximumOutputBytes,
+        bool allowTrailingBytes,
+        CancellationToken cancellationToken)
+    {
         ArgumentOutOfRangeException.ThrowIfNegative(maximumOutputBytes);
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -38,30 +63,36 @@ public static class Level5CompressionDecoder
         cancellationToken.ThrowIfCancellationRequested();
         var outputLength = checked((int)declaredOutputBytes);
         var payload = stream[HeaderLength..];
-        return method switch
+        var decoded = method switch
         {
-            0 => DecodeNone(payload, outputLength),
+            0 => DecodeNone(payload, outputLength, allowTrailingBytes),
             1 => DecodeLz10(payload, outputLength, cancellationToken),
             2 => DecodeHuffman(payload, outputLength, nibbles: true, cancellationToken),
             3 => DecodeHuffman(payload, outputLength, nibbles: false, cancellationToken),
             4 => DecodeRle(payload, outputLength, cancellationToken),
             _ => throw new InvalidOperationException("The supported compression method dispatch is incomplete."),
         };
+        return new Level5DecodedStream(
+            decoded.Bytes,
+            checked(HeaderLength + decoded.PayloadBytesConsumed));
     }
 
-    private static byte[] DecodeNone(ReadOnlySpan<byte> source, int outputLength)
+    private static DecodedPayload DecodeNone(
+        ReadOnlySpan<byte> source,
+        int outputLength,
+        bool allowTrailingBytes)
     {
-        if (source.Length != outputLength)
+        if (source.Length < outputLength || (!allowTrailingBytes && source.Length != outputLength))
         {
             throw Failure(
                 $"uncompressed payload size {source.Length} does not match declared output size {outputLength}",
                 HeaderLength);
         }
 
-        return source.ToArray();
+        return new DecodedPayload(source[..outputLength].ToArray(), outputLength);
     }
 
-    private static byte[] DecodeLz10(
+    private static DecodedPayload DecodeLz10(
         ReadOnlySpan<byte> source,
         int outputLength,
         CancellationToken cancellationToken)
@@ -113,10 +144,10 @@ public static class Level5CompressionDecoder
             }
         }
 
-        return output;
+        return new DecodedPayload(output, inputPosition);
     }
 
-    private static byte[] DecodeHuffman(
+    private static DecodedPayload DecodeHuffman(
         ReadOnlySpan<byte> source,
         int outputLength,
         bool nibbles,
@@ -184,7 +215,7 @@ public static class Level5CompressionDecoder
             output[index] = checked((byte)(low | (high << 4)));
         }
 
-        return output;
+        return new DecodedPayload(output, bits.ConsumedBytes);
     }
 
     private static void ValidateHuffmanTree(
@@ -294,7 +325,7 @@ public static class Level5CompressionDecoder
         throw Failure("Huffman tree contains a cycle or is too deep", HeaderLength);
     }
 
-    private static byte[] DecodeRle(
+    private static DecodedPayload DecodeRle(
         ReadOnlySpan<byte> source,
         int outputLength,
         CancellationToken cancellationToken)
@@ -352,7 +383,7 @@ public static class Level5CompressionDecoder
             inputPosition = checked(inputPosition + literalLength);
         }
 
-        return output;
+        return new DecodedPayload(output, inputPosition);
     }
 
     private static void RequireAvailable(
@@ -383,6 +414,8 @@ public static class Level5CompressionDecoder
     private readonly record struct HuffmanNodeState(int Pair, byte Flags, int Depth);
 
     private readonly record struct HuffmanNodeKey(int Pair, byte Flags);
+
+    private readonly record struct DecodedPayload(byte[] Bytes, int PayloadBytesConsumed);
 
     private ref struct MsbBitReader
     {
@@ -423,5 +456,9 @@ public static class Level5CompressionDecoder
             _remaining = checked(_remaining - 1);
             return bit;
         }
+
+        public int ConsumedBytes => _position;
     }
 }
+
+internal readonly record struct Level5DecodedStream(byte[] Bytes, int ConsumedInputBytes);

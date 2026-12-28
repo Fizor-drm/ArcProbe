@@ -296,6 +296,52 @@ public sealed class CliContractTests
     }
 
     [Fact]
+    public async Task StaticInspectResolvesProfileCodeFileWhenBaseVfsOmitsCodeBin()
+    {
+        var directory = Directory.CreateTempSubdirectory("arcprobe-cli-static-code-");
+        try
+        {
+            var fallbackPath = Path.Combine(directory.FullName, "vanilla-code.bin");
+            var fallbackBytes = new byte[] { 0x10, 0x20, 0x30, 0x40 };
+            await File.WriteAllBytesAsync(fallbackPath, fallbackBytes);
+            var analyzer = new RecordingStaticAnalyzer();
+            var services = FixtureServices.Create(
+                workspaceLoader: new FixtureWorkspaceLoader(fallbackPath),
+                staticAnalyzer: analyzer,
+                baseVfs: new FixtureVfs(includeCode: false));
+            var root = CommandFactory.CreateRootCommand(services);
+            var console = new TestConsole();
+
+            var exitCode = await root.InvokeAsync(
+                [
+                    "static",
+                    "inspect",
+                    "--profile",
+                    "synthetic.profile.json",
+                    "--addr",
+                    "0x004EBA0C",
+                    "--format",
+                    "json",
+                ],
+                console);
+
+            Assert.Equal(0, exitCode);
+            var request = Assert.Single(analyzer.Requests);
+            await using var stream = await request.Overlay.OpenReadAsync(
+                "code.bin",
+                CancellationToken.None);
+            using var buffer = new MemoryStream();
+            await stream.CopyToAsync(buffer);
+            Assert.Equal(fallbackBytes, buffer.ToArray());
+            Assert.Equal(fallbackBytes, await File.ReadAllBytesAsync(fallbackPath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task ProbeOnceMapsTargetCaptureAndHitOptions()
     {
         var probe = new RecordingDynamicProbe();
@@ -420,11 +466,12 @@ public sealed class CliContractTests
             IXrefDiffQuery? xrefDiffQuery = null,
             IStaticAnalyzer? staticAnalyzer = null,
             IDynamicProbe? dynamicProbe = null,
-            Func<string, CancellationToken, Task<byte[]>>? ipsReader = null)
+            Func<string, CancellationToken, Task<byte[]>>? ipsReader = null,
+            IReadOnlyVfs? baseVfs = null)
         {
             return new ApplicationServices(
                 workspaceLoader ?? new FixtureWorkspaceLoader(),
-                new FixtureVfs(),
+                baseVfs ?? new FixtureVfs(),
                 inspectors ?? [new StaticInspector([])],
                 xrefQuery ?? new EmptyXrefQuery(),
                 _ => staticAnalyzer ?? new EmptyStaticAnalyzer(),
@@ -434,7 +481,8 @@ public sealed class CliContractTests
         }
     }
 
-    private sealed class FixtureWorkspaceLoader : IWorkspaceLoader
+    private sealed class FixtureWorkspaceLoader(string vanillaCodeBinPath = "synthetic.code.bin")
+        : IWorkspaceLoader
     {
         public Task<WorkspaceProfile> LoadAsync(
             string profilePath,
@@ -449,13 +497,13 @@ public sealed class CliContractTests
             return new WorkspaceContext(profile, new Dictionary<string, string>());
         }
 
-        private static WorkspaceProfile CreateProfile() =>
+        private WorkspaceProfile CreateProfile() =>
             new(
                 "synthetic",
                 ["0004000000000000"],
                 new WorkspacePaths(
                     "synthetic.fa",
-                    "synthetic.code.bin",
+                    vanillaCodeBinPath,
                     "synthetic.exheader",
                     null,
                     null,
@@ -485,11 +533,11 @@ public sealed class CliContractTests
             Task.FromException<WorkspaceContext>(_exception);
     }
 
-    private sealed class FixtureVfs : IReadOnlyVfs
+    private sealed class FixtureVfs(bool includeCode = true) : IReadOnlyVfs
     {
         public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken)
         {
-            if (virtualPath == "code.bin")
+            if (includeCode && virtualPath == "code.bin")
             {
                 Stream stream = new MemoryStream([0x00, 0xBF, 0x70, 0x47], writable: false);
                 return Task.FromResult(stream);

@@ -106,8 +106,12 @@ public sealed class AnalyzeStaticFunctionUseCase
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var overlay = await WorkspaceIpsOverlay.CreateAsync(
+        var codeVfs = await StaticCodeImageResolver.ResolveAsync(
             baseVfs,
+            workspace.Profile.Paths.VanillaCodeBinPath,
+            cancellationToken);
+        var overlay = await WorkspaceIpsOverlay.CreateAsync(
+            codeVfs,
             workspace.Profile.Paths.ModCodeIpsPath,
             _ipsReader,
             cancellationToken);

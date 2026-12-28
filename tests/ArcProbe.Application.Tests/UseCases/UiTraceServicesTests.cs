@@ -7,6 +7,54 @@ namespace ArcProbe.Application.Tests.UseCases;
 public sealed class UiTraceServicesTests
 {
     [Fact]
+    public async Task AssetSourceRoutesRealXpckThroughBoundedMemberReader()
+    {
+        var archiveBytes = new Level5XpckArchiveBuilder()
+            .AddFile("ui/layout.xa", [0x11, 0x12])
+            .AddFile("ui/texture.xi", [0x13, 0x14, 0x15])
+            .AddFile("scripts/menu.xq", [0x16])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-ui-xpck-{Guid.NewGuid():N}.xpck");
+        await File.WriteAllBytesAsync(archivePath, archiveBytes);
+        try
+        {
+            var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+            var paths = workspace.Profile.Paths with
+            {
+                VanillaFaPath = archivePath,
+                ModFaPath = null,
+            };
+            var configured = new WorkspaceContext(
+                new WorkspaceProfile(
+                    workspace.Profile.ProfileName,
+                    workspace.Profile.TitleIds,
+                    paths,
+                    workspace.Profile.ExternalTools,
+                    workspace.Profile.GdbStub),
+                workspace.InputSha256);
+
+            var assets = await new WorkspaceArchiveUiTraceAssetSource().GetAssetsAsync(
+                configured,
+                CancellationToken.None);
+            var read = await ReadAssetsAsync(assets);
+
+            Assert.Equal(
+                [UiTraceAssetKind.Xq, UiTraceAssetKind.Anmc, UiTraceAssetKind.Imgc],
+                read.Select(asset => asset.Kind));
+            Assert.All(assets, asset => Assert.StartsWith("xpck://", asset.Uri, StringComparison.Ordinal));
+            Assert.Equal(
+                [new byte[] { 0x16 }, new byte[] { 0x11, 0x12 }, new byte[] { 0x13, 0x14, 0x15 }],
+                read.Select(asset => asset.Bytes));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
     public async Task AssetSourceLoadsCompressedLevel5ArchiveAndOpensEachPayloadSlice()
     {
         var archiveBytes = new Level5Arc0ArchiveBuilder()
