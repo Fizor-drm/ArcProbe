@@ -548,13 +548,19 @@ public sealed class LintWorkspaceUseCaseTests
     [InlineData("entry-descriptor")]
     [InlineData("entry-value")]
     [InlineData("unreferenced-string")]
+    [InlineData("invalid-shift-jis")]
+    [InlineData("invalid-utf8")]
     [InlineData("alignment")]
     public async Task ExecuteRequestAllScopeRejectsMalformedCfgMemberWithCompressionLikeHeader(
         string corruption)
     {
         var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
         var cfg = CorruptMisleadingRealCfg(
-            CreateMisleadingRealCfg(includeUnreferencedString: corruption == "unreferenced-string"),
+            CreateMisleadingRealCfg(
+                includeUnreferencedString: corruption == "unreferenced-string",
+                encoding: corruption == "invalid-utf8"
+                    ? SyntheticLevel5CfgEncoding.Utf8
+                    : SyntheticLevel5CfgEncoding.ShiftJis),
             corruption);
         Assert.Equal(3u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(0, 4)) & 0x7u);
         var container = new Level5XpckArchiveBuilder()
@@ -587,6 +593,94 @@ public sealed class LintWorkspaceUseCaseTests
             var diagnostic = Assert.Single(result.Diagnostics);
             Assert.Equal(ArchiveFormatException.DiagnosticCode, diagnostic.Code);
             Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestAllScopeRejectsMalformedOpaqueCfgWithCompressionLikeHeader()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var cfg = CorruptMisleadingRealCfg(CreateMisleadingRealCfg(), "string-bounds");
+        var container = new Level5XpckArchiveBuilder()
+            .AddFile("embedded/opaque.bin", cfg)
+            .Build();
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets/ui", "layout.xa", container)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-malformed-opaque-cfg-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("FAILED", result.Status);
+            Assert.Empty(inspector.Contexts);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(ArchiveFormatException.DiagnosticCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("empty")]
+    [InlineData("adjacent")]
+    [InlineData("zero-length")]
+    public async Task ExecuteRequestAllScopeAcceptsValidEmptyCfgStringLayouts(string layout)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var cfg = CreateEmptyStringRealCfg(layout);
+        Assert.Equal(3u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(0, 4)) & 0x7u);
+        var container = new Level5XpckArchiveBuilder()
+            .AddFile("embedded/data.cfg.bin", cfg)
+            .Build();
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets/ui", "layout.xa", container)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-empty-cfg-strings-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Empty(inspector.Contexts);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
         }
         finally
         {
@@ -1127,9 +1221,11 @@ public sealed class LintWorkspaceUseCaseTests
             .Build();
     }
 
-    private static byte[] CreateMisleadingRealCfg(bool includeUnreferencedString = false)
+    private static byte[] CreateMisleadingRealCfg(
+        bool includeUnreferencedString = false,
+        SyntheticLevel5CfgEncoding encoding = SyntheticLevel5CfgEncoding.ShiftJis)
     {
-        var builder = new Level5CfgBinBuilder();
+        var builder = new Level5CfgBinBuilder().WithEncoding(encoding);
         var stringOffset = builder.AddString("value0");
         if (includeUnreferencedString)
         {
@@ -1197,12 +1293,50 @@ public sealed class LintWorkspaceUseCaseTests
                 var stringLength = BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(8, 4));
                 cfg[checked((int)(stringOffset + stringLength - 1))] = (byte)'x';
                 return cfg;
+            case "invalid-shift-jis":
+                var shiftJisStringOffset = BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(4, 4));
+                cfg[shiftJisStringOffset] = 0x81;
+                cfg[shiftJisStringOffset + 1] = 0x20;
+                return cfg;
+            case "invalid-utf8":
+                var utf8StringOffset = BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(4, 4));
+                cfg[utf8StringOffset] = 0xff;
+                return cfg;
             case "alignment":
                 BinaryPrimitives.WriteUInt32LittleEndian(cfg.AsSpan(4, 4), 0x3a4u);
                 return cfg;
             default:
                 throw new ArgumentOutOfRangeException(nameof(corruption));
         }
+    }
+
+    private static byte[] CreateEmptyStringRealCfg(string layout)
+    {
+        var builder = new Level5CfgBinBuilder();
+        var stringOffsets = layout switch
+        {
+            "empty" => new[] { builder.AddString(string.Empty) },
+            "adjacent" => new[] { builder.AddString(string.Empty), builder.AddString(string.Empty) },
+            "zero-length" => Array.Empty<int>(),
+            _ => throw new ArgumentOutOfRangeException(nameof(layout)),
+        };
+        for (var index = 0; index < 43; index++)
+        {
+            var valueCount = index < 13 ? 4 : 3;
+            var values = new SyntheticLevel5CfgValue[valueCount];
+            values[0] = layout == "zero-length"
+                ? SyntheticLevel5CfgValue.Integer(0)
+                : SyntheticLevel5CfgValue.String(
+                    layout == "adjacent" ? stringOffsets[index % 2] : stringOffsets[0]);
+            for (var valueIndex = 1; valueIndex < values.Length; valueIndex++)
+            {
+                values[valueIndex] = SyntheticLevel5CfgValue.Integer(0);
+            }
+
+            builder.AddEntry($"entry-{index:D2}", values);
+        }
+
+        return builder.Build();
     }
 
     private static int GetMisleadingCfgChecksumOffset(byte[] cfg)

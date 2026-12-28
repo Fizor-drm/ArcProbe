@@ -271,8 +271,7 @@ public static class ArchiveDirectoryFactory
             return;
         }
 
-        if (cfgEvidence != Level5CfgLayoutEvidenceKind.None &&
-            member.VirtualPath.EndsWith(".cfg.bin", StringComparison.OrdinalIgnoreCase))
+        if (cfgEvidence != Level5CfgLayoutEvidenceKind.None)
         {
             throw new ArchiveFormatException(
                 "Level-5 CfgBin member",

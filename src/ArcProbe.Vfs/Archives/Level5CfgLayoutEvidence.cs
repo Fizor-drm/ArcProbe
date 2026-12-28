@@ -7,7 +7,6 @@ internal enum Level5CfgLayoutEvidenceKind
 {
     None,
     Incomplete,
-    Complete,
 }
 
 internal static class Level5CfgLayoutEvidence
@@ -64,11 +63,7 @@ internal static class Level5CfgLayoutEvidence
             return Level5CfgLayoutEvidenceKind.None;
         }
 
-        return footerMagicValid &&
-            encoding is not null &&
-            structuralEvidence
-                ? Level5CfgLayoutEvidenceKind.Complete
-                : Level5CfgLayoutEvidenceKind.Incomplete;
+        return Level5CfgLayoutEvidenceKind.Incomplete;
     }
 
     private static bool ValidateStringBlob(

@@ -155,7 +155,12 @@ public sealed class Level5CfgBinaryCodec
     {
         var bytes = document.OriginalBytes.Span;
         if (document.StringTableOffset % Alignment != 0 ||
-            document.StringTableOffset < EntryHeaderLength)
+            document.StringTableOffset < EntryHeaderLength ||
+            !IsValidEncoding(
+                document.TextEncoding,
+                bytes,
+                document.StringTableOffset,
+                document.StringTableLength))
         {
             return false;
         }
@@ -322,8 +327,11 @@ public sealed class Level5CfgBinaryCodec
             }
 
             var segmentEnd = position;
-            if (!references.Any(reference =>
-                    reference >= segmentStart && reference < segmentEnd))
+            var referenced = segmentStart == segmentEnd
+                ? references.Contains(segmentStart)
+                : references.Any(reference =>
+                    reference >= segmentStart && reference < segmentEnd);
+            if (!referenced)
             {
                 return false;
             }
@@ -343,6 +351,15 @@ public sealed class Level5CfgBinaryCodec
                 checksum.SectionOffset,
                 document.FooterOffset,
                 out var layout))
+        {
+            return false;
+        }
+
+        if (!IsValidEncoding(
+                document.TextEncoding,
+                bytes,
+                layout.NameStart,
+                layout.NameLength))
         {
             return false;
         }
