@@ -153,6 +153,10 @@ public sealed class LintWorkspaceUseCase
                     : null;
                 if (skipDiagnostic is not null)
                 {
+                    await ArchiveDirectoryFactory.VerifyXpckContainerIfPresentAsync(
+                        overlay.Vfs,
+                        virtualPath,
+                        cancellationToken);
                     diagnostics.Add(skipDiagnostic);
                     continue;
                 }
