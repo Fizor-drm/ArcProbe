@@ -132,14 +132,19 @@ public sealed class LintWorkspaceUseCase
                 baseVfs,
                 scope,
                 cancellationToken);
-            var ipsPath = target.IsArchive
-                ? request.IpsPath
-                : request.IpsPath ?? workspace.Profile.Paths.ModCodeIpsPath;
+            var ipsPath = request.IpsPath ?? workspace.Profile.Paths.ModCodeIpsPath;
+            var codeImageSourceVfs = ipsPath is null
+                ? null
+                : await StaticCodeImageResolver.ResolveAsync(
+                    target.Vfs,
+                    workspace.Profile.Paths.VanillaCodeBinPath,
+                    cancellationToken);
             var overlay = await WorkspaceIpsOverlay.CreateAsync(
                 target.Vfs,
                 ipsPath,
                 _ipsReader,
-                cancellationToken);
+                cancellationToken,
+                codeImageSourceVfs);
             foreach (var virtualPath in target.VirtualPaths)
             {
                 cancellationToken.ThrowIfCancellationRequested();
