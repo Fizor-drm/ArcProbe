@@ -1,0 +1,72 @@
+<Window x:Class="ArcProbe.WpfHost.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="ArcProbe"
+        Height="720"
+        Width="1100"
+        MinHeight="520"
+        MinWidth="820">
+    <Grid Margin="16">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <WrapPanel Grid.Row="0" Margin="0,0,0,12">
+            <TextBlock Margin="0,0,6,6" VerticalAlignment="Center" Text="Profile" />
+            <TextBox x:Name="ProfilePathBox" Width="240" Margin="0,0,12,6" />
+            <TextBlock Margin="0,0,6,6" VerticalAlignment="Center" Text="Target" />
+            <TextBox x:Name="TargetPathBox" Width="220" Margin="0,0,12,6" />
+            <Button Margin="0,0,16,6" Padding="12,4" Click="OnLintWorkspaceClick" Content="Lint workspace" />
+            <TextBlock Margin="0,0,6,6" VerticalAlignment="Center" Text="Texture" />
+            <TextBox x:Name="TextureNameBox" Width="160" Margin="0,0,12,6" />
+            <Button Margin="0,0,0,6" Padding="12,4" Click="OnTraceMenuIconClick" Content="Trace menu icon" />
+        </WrapPanel>
+
+        <TabControl Grid.Row="1">
+            <TabItem Header="Application Results">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="16">
+                        <Grid Margin="0,0,0,16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="16" />
+                                <ColumnDefinition Width="*" />
+                            </Grid.ColumnDefinitions>
+
+                            <Border Grid.Column="0" Padding="12" BorderBrush="#C8C8C8" BorderThickness="1" CornerRadius="3">
+                                <StackPanel>
+                                    <TextBlock FontSize="16" FontWeight="SemiBold" Text="Workspace lint" />
+                                    <TextBlock Margin="0,6,0,0" Text="{Binding LintSummary}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+
+                            <Border Grid.Column="2" Padding="12" BorderBrush="#C8C8C8" BorderThickness="1" CornerRadius="3">
+                                <StackPanel>
+                                    <TextBlock FontSize="16" FontWeight="SemiBold" Text="Menu icon trace" />
+                                    <TextBlock Margin="0,6,0,0" Text="{Binding UiTraceSummary}" TextWrapping="Wrap" />
+                                </StackPanel>
+                            </Border>
+                        </Grid>
+
+                        <TextBlock Margin="0,0,0,8" Foreground="#B00020" Text="{Binding LastError}" TextWrapping="Wrap" />
+
+                        <DataGrid Height="380"
+                                  AutoGenerateColumns="False"
+                                  CanUserAddRows="False"
+                                  CanUserDeleteRows="False"
+                                  IsReadOnly="True"
+                                  ItemsSource="{Binding Diagnostics}">
+                            <DataGrid.Columns>
+                                <DataGridTextColumn Width="140" Header="Code" Binding="{Binding Code}" />
+                                <DataGridTextColumn Width="90" Header="Severity" Binding="{Binding Severity}" />
+                                <DataGridTextColumn Width="260" Header="Location" Binding="{Binding Location}" />
+                                <DataGridTextColumn Width="*" Header="Remediation" Binding="{Binding Remediation}" />
+                            </DataGrid.Columns>
+                        </DataGrid>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

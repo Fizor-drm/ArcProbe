@@ -1,0 +1,249 @@
+using ArcProbe.Adapters.Gdb;
+using ArcProbe.Application.UseCases;
+using ArcProbe.Application.Workspace;
+using ArcProbe.Domain.Contracts;
+using ArcProbe.Domain.Diagnostics;
+using ArcProbe.Domain.Workspace;
+using ArcProbe.Tests.Synthetic.Archives;
+
+namespace ArcProbe.Application.Tests.UseCases;
+
+public sealed class LintWorkspaceUseCaseTests
+{
+    [Fact]
+    public async Task ExecuteAggregatesConfiguredInspectorDiagnosticsInConfigurationOrder()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace();
+        var vfs = new FixtureVfs();
+        var warning = Diagnostic("SYNTHETIC-WARNING", DiagnosticSeverity.Warning);
+        var error = Diagnostic("SYNTHETIC-ERROR", DiagnosticSeverity.Error);
+        var info = Diagnostic("SYNTHETIC-INFO", DiagnosticSeverity.Info);
+        var first = new RecordingInspector([warning, error]);
+        var second = new RecordingInspector([info]);
+        var useCase = new LintWorkspaceUseCase(
+            new FixtureWorkspaceLoader(workspace),
+            [first, second]);
+
+        var result = await useCase.ExecuteAsync(
+            workspace,
+            vfs,
+            "synthetic/cfg.bin",
+            CancellationToken.None);
+
+        Assert.Equal("FAILED", result.Status);
+        Assert.Equal(1, result.ErrorCount);
+        Assert.Equal(1, result.WarningCount);
+        Assert.Equal([warning, error, info], result.Diagnostics);
+        Assert.Same(warning, result.Diagnostics[0]);
+        Assert.Same(error, result.Diagnostics[1]);
+        Assert.Same(info, result.Diagnostics[2]);
+        Assert.Equal(
+            ["synthetic/cfg.bin", "synthetic/cfg.bin"],
+            first.Contexts.Concat(second.Contexts).Select(context => context.VirtualPath));
+        Assert.All(first.Contexts.Concat(second.Contexts), context => Assert.Same(vfs, context.Vfs));
+    }
+
+    [Fact]
+    public async Task ExecuteLoadsProfileAndMapsValidationFailureToStableDiagnostic()
+    {
+        var loader = new FailingWorkspaceLoader(
+            new WorkspaceProfileValidationException("gdbStub.port", "The port is invalid."));
+        var useCase = new LintWorkspaceUseCase(loader, []);
+
+        var result = await useCase.ExecuteAsync(
+            "synthetic.profile.json",
+            new FixtureVfs(),
+            "synthetic/cfg.bin",
+            CancellationToken.None);
+
+        Assert.Equal("FAILED", result.Status);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("L5-PROFILE-001", diagnostic.Code);
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+        Assert.Equal("gdbStub.port", diagnostic.Location);
+    }
+
+    [Fact]
+    public async Task ExecuteMapsAdapterFailureAndContinuesWithRemainingInspectors()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace();
+        var failure = new GdbMiAdapterException(
+            GdbMiAdapterFailureKind.ConnectionFailed,
+            "Synthetic connection failure.",
+            command: null,
+            response: null);
+        var successful = new RecordingInspector(
+            [Diagnostic("SYNTHETIC-OK", DiagnosticSeverity.Info)]);
+        var useCase = new LintWorkspaceUseCase(
+            new FixtureWorkspaceLoader(workspace),
+            [new FailingInspector(failure), successful]);
+
+        var result = await useCase.ExecuteAsync(
+            workspace,
+            new FixtureVfs(),
+            "synthetic/cfg.bin",
+            CancellationToken.None);
+
+        Assert.Equal("FAILED", result.Status);
+        Assert.Equal(2, result.Diagnostics.Count);
+        Assert.Equal("L5-ADAPTER-001", result.Diagnostics[0].Code);
+        Assert.Equal(DiagnosticSeverity.Error, result.Diagnostics[0].Severity);
+        Assert.Equal("SYNTHETIC-OK", result.Diagnostics[1].Code);
+    }
+
+    [Fact]
+    public async Task ExecuteMapsCancellationToStableDiagnostic()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace();
+        var useCase = new LintWorkspaceUseCase(
+            new FixtureWorkspaceLoader(workspace),
+            [new FailingInspector(new OperationCanceledException("Synthetic cancellation."))]);
+
+        var result = await useCase.ExecuteAsync(
+            workspace,
+            new FixtureVfs(),
+            "synthetic/cfg.bin",
+            CancellationToken.None);
+
+        Assert.Equal("FAILED", result.Status);
+        var diagnostic = Assert.Single(result.Diagnostics);
+        Assert.Equal("L5-CANCEL-001", diagnostic.Code);
+        Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+    }
+
+    [Theory]
+    [InlineData(null, "data/a.cfg.bin|other/c.cfg.bin")]
+    [InlineData("auto", "data/a.cfg.bin|other/c.cfg.bin")]
+    [InlineData("cfg", "data/a.cfg.bin|other/c.cfg.bin")]
+    [InlineData("all", "data/a.cfg.bin|data/b.bin|other/c.cfg.bin")]
+    public async Task ExecuteRequestScopeSelectsArchiveTargets(
+        string? scope,
+        string expectedPaths)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new SyntheticArc0Builder()
+            .AddFile("data/a.cfg.bin", [0x01])
+            .AddFile("data/b.bin", [0x02])
+            .AddFile("other/c.cfg.bin", [0x03])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: scope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal(
+                expectedPaths.Split('|'),
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("cfg", false)]
+    [InlineData("all", true)]
+    public async Task ExecuteRequestScopeAppliesToExplicitTarget(
+        string scope,
+        bool expectedInspected)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var inspector = new RecordingInspector([]);
+        var useCase = new LintWorkspaceUseCase(
+            new FixtureWorkspaceLoader(workspace),
+            [inspector]);
+
+        await useCase.ExecuteAsync(
+            new LintWorkspaceRequest(
+                "synthetic.profile.json",
+                "virtual/readme.bin",
+                Scope: scope),
+            new FixtureVfs(),
+            CancellationToken.None);
+
+        Assert.Equal(expectedInspected ? 1 : 0, inspector.Contexts.Count);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ui")]
+    public async Task ExecuteRequestRejectsUnsupportedScopeBeforeLoading(string scope)
+    {
+        var useCase = new LintWorkspaceUseCase(
+            new FailingWorkspaceLoader(new InvalidOperationException("The loader must not run.")),
+            []);
+
+        await Assert.ThrowsAsync<ArgumentException>(() => useCase.ExecuteAsync(
+            new LintWorkspaceRequest(
+                "synthetic.profile.json",
+                "virtual/cfg.bin",
+                Scope: scope),
+            new FixtureVfs(),
+            CancellationToken.None));
+    }
+
+    private static Diagnostic Diagnostic(string code, DiagnosticSeverity severity) =>
+        new(code, severity, "memory://synthetic#0x0", "expected", "actual", "synthetic remediation");
+
+    private sealed class FixtureVfs : IReadOnlyVfs
+    {
+        public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Stream stream = new MemoryStream([0x01], writable: false);
+            return Task.FromResult(stream);
+        }
+    }
+
+    private sealed class FixtureWorkspaceLoader(WorkspaceContext workspace) : IWorkspaceLoader
+    {
+        public Task<WorkspaceContext> LoadAsync(string profilePath, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(workspace);
+        }
+    }
+
+    private sealed class FailingWorkspaceLoader(Exception failure) : IWorkspaceLoader
+    {
+        public Task<WorkspaceContext> LoadAsync(string profilePath, CancellationToken cancellationToken) =>
+            Task.FromException<WorkspaceContext>(failure);
+    }
+
+    private sealed class RecordingInspector(IReadOnlyList<Diagnostic> diagnostics) : IInspector
+    {
+        public List<InspectionContext> Contexts { get; } = [];
+
+        public Task<IReadOnlyList<Diagnostic>> InspectAsync(
+            InspectionContext context,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Contexts.Add(context);
+            return Task.FromResult(diagnostics);
+        }
+    }
+
+    private sealed class FailingInspector(Exception failure) : IInspector
+    {
+        public Task<IReadOnlyList<Diagnostic>> InspectAsync(
+            InspectionContext context,
+            CancellationToken cancellationToken) =>
+            Task.FromException<IReadOnlyList<Diagnostic>>(failure);
+    }
+}
