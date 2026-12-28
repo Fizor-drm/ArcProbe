@@ -377,19 +377,19 @@ public sealed class LintWorkspaceUseCaseTests
     }
 
     [Theory]
-    [InlineData("assets/layout.xa", false, "ANMC")]
-    [InlineData("assets/pack.pck", true, null)]
-    [InlineData("assets/model.xc", true, null)]
-    public async Task ExecuteRequestAllScopeRoutesRealArc0VirtualPathsByAssetKind(
+    [InlineData("assets/layout.xa", "ANMC")]
+    [InlineData("assets/pack.pck", "XPCK")]
+    [InlineData("assets/model.xc", "XPCK")]
+    public async Task ExecuteRequestAllScopeValidatesRealContainerVirtualPathsBeforeSkipping(
         string targetVirtualPath,
-        bool expectedInspected,
-        string? expectedCodec)
+        string expectedCodec)
     {
         var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var container = CreateValidXpckContainer();
         var archive = new Level5Arc0ArchiveBuilder()
-            .AddFile("assets", "layout.xa", [0x01])
-            .AddFile("assets", "pack.pck", [0x02])
-            .AddFile("assets", "model.xc", [0x03])
+            .AddFile("assets", "layout.xa", container)
+            .AddFile("assets", "pack.pck", container)
+            .AddFile("assets", "model.xc", container)
             .Build();
         var archivePath = Path.Combine(
             Path.GetTempPath(),
@@ -411,22 +411,12 @@ public sealed class LintWorkspaceUseCaseTests
                 CancellationToken.None);
 
             Assert.Equal("PASS", result.Status);
-            if (expectedInspected)
-            {
-                Assert.Empty(result.Diagnostics);
-                Assert.Equal(
-                    [targetVirtualPath],
-                    inspector.Contexts.Select(context => context.VirtualPath));
-            }
-            else
-            {
-                Assert.Empty(inspector.Contexts);
-                var diagnostic = Assert.Single(result.Diagnostics);
-                Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
-                Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
-                Assert.Equal(targetVirtualPath, diagnostic.Location);
-                Assert.Contains(expectedCodec!, diagnostic.Actual, StringComparison.Ordinal);
-            }
+            Assert.Empty(inspector.Contexts);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+            Assert.Equal(targetVirtualPath, diagnostic.Location);
+            Assert.Contains(expectedCodec, diagnostic.Actual, StringComparison.Ordinal);
         }
         finally
         {
@@ -502,6 +492,9 @@ public sealed class LintWorkspaceUseCaseTests
     [InlineData("name-table", "texture.xi")]
     [InlineData("bounds", "layout.xa")]
     [InlineData("decode", "texture.xi")]
+    [InlineData("non-container", "layout.xa")]
+    [InlineData("non-container", "pack.pck")]
+    [InlineData("non-container", "model.xc")]
     public async Task ExecuteRequestAllScopeFailsClosedForInvalidRealAssetContainers(
         string corruption,
         string fileName)
@@ -973,7 +966,7 @@ public sealed class LintWorkspaceUseCaseTests
     {
         return new Level5Arc0ArchiveBuilder()
             .AddFile("assets", "mixed.cfg.bin", CreateRealCfg())
-            .AddFile("assets/ui", "layout.xa", [0x01])
+            .AddFile("assets/ui", "layout.xa", CreateValidXpckContainer())
             .AddFile("assets/ui", "texture.xi", [0x02])
             .Build();
     }
@@ -981,7 +974,7 @@ public sealed class LintWorkspaceUseCaseTests
     private static byte[] CreateRealXpckArchive(bool isXfsp)
     {
         return new Level5XpckArchiveBuilder(isXfsp)
-            .AddFile("ui/layout.xa", [0x01])
+            .AddFile("ui/layout.xa", CreateValidXpckContainer())
             .AddFile("ui/texture.xi", [0x02])
             .Build();
     }
@@ -1013,9 +1006,18 @@ public sealed class LintWorkspaceUseCaseTests
                         "embedded/broken.bin",
                         Level5ArchiveFixtureBuilder.CreateStream(1, 4, [0x80, 0x00]))
                     .Build();
+            case "non-container":
+                return [0x4e, 0x4f, 0x54, 0x58];
             default:
                 throw new ArgumentOutOfRangeException(nameof(corruption));
         }
+    }
+
+    private static byte[] CreateValidXpckContainer()
+    {
+        return new Level5XpckArchiveBuilder()
+            .AddFile("embedded/raw.bin", [0x01])
+            .Build();
     }
 
     private static async Task<byte[]> ReadAllAsync(IReadOnlyVfs vfs, string virtualPath)

@@ -153,10 +153,18 @@ public sealed class LintWorkspaceUseCase
                     : null;
                 if (skipDiagnostic is not null)
                 {
-                    await ArchiveDirectoryFactory.VerifyXpckContainerIfPresentAsync(
+                    var isContainer = await ArchiveDirectoryFactory.VerifyXpckContainerIfPresentAsync(
                         overlay.Vfs,
                         virtualPath,
                         cancellationToken);
+                    if (RequiresRealContainer(virtualPath) && !isContainer)
+                    {
+                        throw new ArchiveFormatException(
+                            "XPCK/XFSP Level-5 container",
+                            $"container@{virtualPath}",
+                            $"The real archive member '{virtualPath}' does not contain a complete XPCK/XFSP container header.");
+                    }
+
                     diagnostics.Add(skipDiagnostic);
                     continue;
                 }
@@ -337,6 +345,8 @@ public sealed class LintWorkspaceUseCase
         {
             _ when virtualPath.EndsWith(".xa", StringComparison.OrdinalIgnoreCase) => ("ANMC", ".xa"),
             _ when virtualPath.EndsWith(".xi", StringComparison.OrdinalIgnoreCase) => ("IMGC", ".xi"),
+            _ when virtualPath.EndsWith(".pck", StringComparison.OrdinalIgnoreCase) => ("XPCK", ".pck"),
+            _ when virtualPath.EndsWith(".xc", StringComparison.OrdinalIgnoreCase) => ("XPCK", ".xc"),
             _ => (string.Empty, string.Empty),
         };
         if (codec.Length == 0)
@@ -348,9 +358,18 @@ public sealed class LintWorkspaceUseCase
             UnsupportedRealAssetSkipCode,
             DiagnosticSeverity.Info,
             virtualPath,
-            $"an informational skip for a real {extension} asset whose {codec} codec is synthetic-only",
-            $"Synthetic-only {codec} inspection was skipped for the real archive asset.",
-            $"Use the cfg or auto scope for migrated CFG assets until real {codec} support is available.");
+            $"an informational skip for a real {extension} asset whose internal codec support is incomplete",
+            codec == "XPCK"
+                ? "Validated real XPCK container inspection was skipped because its internal asset codecs are not migrated."
+                : $"Synthetic-only {codec} inspection was skipped for the real archive asset.",
+            "Use the cfg or auto scope for migrated CFG assets until the remaining asset codecs are available.");
+    }
+
+    private static bool RequiresRealContainer(string virtualPath)
+    {
+        return virtualPath.EndsWith(".xa", StringComparison.OrdinalIgnoreCase) ||
+            virtualPath.EndsWith(".pck", StringComparison.OrdinalIgnoreCase) ||
+            virtualPath.EndsWith(".xc", StringComparison.OrdinalIgnoreCase);
     }
 
     private static string NormalizeScope(string? scope)
