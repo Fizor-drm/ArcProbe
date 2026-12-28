@@ -135,6 +135,32 @@ public sealed class GdbOneShotProbeTests
     }
 
     [Fact]
+    public async Task CaptureAsync_BreakpointDeleteFailure_MarksCleanupUnclean()
+    {
+        await using var server = new MockGdbMiServer(
+            new MockGdbMiServerOptions(
+                MockGdbMiScenario.NormalHit,
+                FailBreakDelete: true));
+        var (adapter, probe) = CreateAdapterAndProbe(server);
+
+        var result = await probe.CaptureAsync(CreateSpec(), CancellationToken.None);
+
+        Assert.False(result.DetachedCleanly);
+        Assert.False(adapter.BreakpointsDeletedCleanly);
+        Assert.True(adapter.DetachAcknowledged);
+        Assert.False(adapter.DetachedCleanly);
+        Assert.Contains(
+            result.Diagnostics,
+            diagnostic => diagnostic.Code == "GDB_CLEANUP_FAILED" &&
+                          diagnostic.Severity == ArcProbe.Domain.Diagnostics.DiagnosticSeverity.Error);
+        Assert.Contains(
+            result.Diagnostics,
+            diagnostic => diagnostic.Code == "GDB_CLEANUP_DIAGNOSTIC" &&
+                          diagnostic.Actual.Contains("breakpoint deletion", StringComparison.OrdinalIgnoreCase));
+        AssertCleanupLifecycle(server, expectedDetachedCleanly: true);
+    }
+
+    [Fact]
     public async Task CaptureAsync_CallerCancellation_UsesSameCleanupPath()
     {
         await using var server = new MockGdbMiServer(
@@ -158,11 +184,11 @@ public sealed class GdbOneShotProbeTests
                 FailProcessTermination: true));
         var (adapter, probe) = CreateAdapterAndProbe(server);
 
-        var exception = await Assert.ThrowsAsync<InvalidOperationException>(
+        var exception = await Assert.ThrowsAsync<GdbOneShotProbeException>(
             () => probe.CaptureAsync(CreateSpec(), CancellationToken.None));
 
         Assert.Contains("GDB cleanup failed", exception.Message, StringComparison.Ordinal);
-        Assert.True(adapter.DetachedCleanly);
+        Assert.False(adapter.DetachedCleanly);
         Assert.True(adapter.CleanupCompleted);
         Assert.Contains(
             adapter.GetCleanupDiagnostics(),
@@ -184,11 +210,18 @@ public sealed class GdbOneShotProbeTests
             maximumStandardOutputBytes: 128,
             cleanupTimeout: TimeSpan.FromMilliseconds(50));
 
-        var exception = await Assert.ThrowsAsync<GdbMiAdapterException>(
+        var exception = await Assert.ThrowsAsync<AggregateException>(
             () => probe.CaptureAsync(CreateSpec(), CancellationToken.None));
 
-        Assert.Equal(GdbMiAdapterFailureKind.OutputLimitExceeded, exception.FailureKind);
-        Assert.Contains("raw stdout line", exception.Message, StringComparison.OrdinalIgnoreCase);
+        var primary = Assert.Single(
+            exception.InnerExceptions.OfType<GdbMiAdapterException>());
+        var cleanup = Assert.Single(
+            exception.InnerExceptions.OfType<GdbOneShotProbeException>());
+        Assert.Equal(GdbMiAdapterFailureKind.OutputLimitExceeded, primary.FailureKind);
+        Assert.Contains("raw stdout line", primary.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            cleanup.Diagnostics,
+            diagnostic => diagnostic.Code == "GDB_CLEANUP_DIAGNOSTIC");
         Assert.Equal(128, server.ProcessSpecification?.MaxCapturedBytes);
         Assert.True(server.ProcessTerminationRequested);
         AssertCleanupLifecycle(server, expectedDetachedCleanly: true);
@@ -205,11 +238,18 @@ public sealed class GdbOneShotProbeTests
             maximumBufferedEventBytes: 96,
             cleanupTimeout: TimeSpan.FromMilliseconds(50));
 
-        var exception = await Assert.ThrowsAsync<GdbMiAdapterException>(
+        var exception = await Assert.ThrowsAsync<AggregateException>(
             () => probe.CaptureAsync(CreateSpec(), CancellationToken.None));
 
-        Assert.Equal(GdbMiAdapterFailureKind.OutputLimitExceeded, exception.FailureKind);
-        Assert.Contains("async event", exception.Message, StringComparison.OrdinalIgnoreCase);
+        var primary = Assert.Single(
+            exception.InnerExceptions.OfType<GdbMiAdapterException>());
+        var cleanup = Assert.Single(
+            exception.InnerExceptions.OfType<GdbOneShotProbeException>());
+        Assert.Equal(GdbMiAdapterFailureKind.OutputLimitExceeded, primary.FailureKind);
+        Assert.Contains("async event", primary.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains(
+            cleanup.Diagnostics,
+            diagnostic => diagnostic.Code == "GDB_CLEANUP_DIAGNOSTIC");
         Assert.True(server.ProcessTerminationRequested);
         AssertCleanupLifecycle(server, expectedDetachedCleanly: true);
     }

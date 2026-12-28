@@ -1,10 +1,12 @@
 using ArcProbe.Adapters.Gdb;
+using ArcProbe.Application.Composition;
 using ArcProbe.Application.UseCases;
 using ArcProbe.Application.Workspace;
 using ArcProbe.Domain.Addresses;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.Tests.Synthetic.Gdb;
 
 namespace ArcProbe.Application.Tests.UseCases;
 
@@ -103,6 +105,46 @@ public sealed class CaptureDynamicProbeUseCaseTests
     }
 
     [Fact]
+    public async Task ExecutePreservesCleanupDiagnosticsWhenCaptureAndCleanupFailTogether()
+    {
+        await using var server = new MockGdbMiServer(
+            new MockGdbMiServerOptions(
+                MockGdbMiScenario.NormalHit,
+                FailBreakInsert: true,
+                FailBreakDelete: true));
+        var workspace = UseCaseTestData.CreateWorkspace();
+        var services = ApplicationServices.CreateProduction(
+            workspace.Profile,
+            new EmptyVfs(),
+            _ => throw new InvalidOperationException("The static analyzer is unused."),
+            server);
+
+        var result = await services.CaptureDynamicProbe.ExecuteAsync(
+            workspace,
+            CreateSpec(),
+            CancellationToken.None);
+
+        Assert.False(result.DetachedCleanly);
+        Assert.Empty(result.Hits);
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "L5-ADAPTER-001");
+        Assert.Contains(
+            result.Diagnostics,
+            diagnostic => diagnostic.Code == "GDB_CLEANUP_DIAGNOSTIC" &&
+                          diagnostic.Actual.Contains("breakpoint deletion", StringComparison.OrdinalIgnoreCase));
+        Assert.Contains(result.Diagnostics, diagnostic => diagnostic.Code == "GDB_CLEANUP_FAILED");
+        Assert.All(
+            result.Diagnostics,
+            diagnostic => Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity));
+        Assert.Contains(
+            server.Commands,
+            command => command.EndsWith("-break-delete", StringComparison.Ordinal));
+        Assert.Contains(
+            server.Commands,
+            command => command.EndsWith("-target-detach", StringComparison.Ordinal));
+        Assert.True(server.ProcessTerminationRequested);
+    }
+
+    [Fact]
     public async Task ExecuteMapsProfileValidationFailureAndCancellationToStableDiagnostics()
     {
         var spec = CreateSpec();
@@ -166,5 +208,11 @@ public sealed class CaptureDynamicProbeUseCaseTests
     {
         public Task<ProbeCaptureResult> CaptureAsync(ProbeSpec spec, CancellationToken cancellationToken) =>
             Task.FromException<ProbeCaptureResult>(failure);
+    }
+
+    private sealed class EmptyVfs : IReadOnlyVfs
+    {
+        public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken) =>
+            Task.FromException<Stream>(new FileNotFoundException(virtualPath, virtualPath));
     }
 }

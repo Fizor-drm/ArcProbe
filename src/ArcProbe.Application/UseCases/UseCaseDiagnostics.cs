@@ -1,4 +1,5 @@
 using ArcProbe.Adapters.Gdb;
+using ArcProbe.Adapters.Ghidra;
 using ArcProbe.Adapters.Rizin;
 using ArcProbe.Application.Archives;
 using ArcProbe.Application.Workspace;
@@ -41,6 +42,7 @@ public static class UseCaseDiagnostics
                 operation,
                 rizinException.FailureKind.ToString(),
                 rizinException.Message),
+            GhidraAdapterException ghidraException => ghidraException.Diagnostic,
             GdbMiAdapterException gdbException => AdapterFailure(
                 gdbException.Command ?? operation,
                 operation,
@@ -89,6 +91,7 @@ public static class UseCaseDiagnostics
             WorkspaceProfileValidationException or
             ArchiveFormatException or
             RizinAdapterException or
+            GhidraAdapterException or
             GdbMiAdapterException or
             InvalidDataException or
             IOException or

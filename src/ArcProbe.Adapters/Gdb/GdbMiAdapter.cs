@@ -130,6 +130,12 @@ public sealed class GdbMiAdapter : IAsyncDisposable
 
     public bool CleanupCompleted { get; private set; }
 
+    public bool CleanupAttempted { get; private set; }
+
+    public bool BreakpointsDeletedCleanly { get; private set; }
+
+    public bool DetachAcknowledged { get; private set; }
+
     public bool DetachedCleanly { get; private set; }
 
     public Exception? TerminationFailure { get; private set; }
@@ -453,13 +459,16 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             return;
         }
 
+        CleanupAttempted = true;
         Exception? terminationFailure = null;
+        var breakpointsDeletedCleanly = false;
+        var detachAcknowledged = false;
         try
         {
-            _ = await TryCleanupCommandAsync(GdbMiCommand.BreakDelete());
+            var breakDeleteResponse = await TryCleanupCommandAsync(GdbMiCommand.BreakDelete());
+            breakpointsDeletedCleanly = IsSuccessfulCleanupCommand(breakDeleteResponse);
             var detachResponse = await TryCleanupCommandAsync(GdbMiCommand.TargetDetach());
-            DetachedCleanly = detachResponse?.IsCommandResult == true &&
-                              detachResponse.RecordClass == "done";
+            detachAcknowledged = IsSuccessfulCleanupCommand(detachResponse);
         }
         finally
         {
@@ -476,6 +485,12 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             }
             finally
             {
+                BreakpointsDeletedCleanly = breakpointsDeletedCleanly;
+                DetachAcknowledged = detachAcknowledged;
+                DetachedCleanly =
+                    breakpointsDeletedCleanly &&
+                    detachAcknowledged &&
+                    terminationFailure is null;
                 CleanupCompleted = true;
             }
         }
@@ -492,10 +507,9 @@ public sealed class GdbMiAdapter : IAsyncDisposable
         try
         {
             var response = await SendCommandCoreAsync(command, timeoutSource.Token);
-            if (!response.IsSuccess)
+            if (!IsSuccessfulCleanupCommand(response))
             {
                 RecordCleanupDiagnostic(FormatCommandFailure(command.Operation, response));
-                return response;
             }
 
             return response;
@@ -507,6 +521,10 @@ public sealed class GdbMiAdapter : IAsyncDisposable
             return null;
         }
     }
+
+    private static bool IsSuccessfulCleanupCommand(GdbMiResponse? response) =>
+        response?.IsCommandResult == true &&
+        response.RecordClass == "done";
 
     private void CompleteOutput(
         GdbMiAdapterFailureKind failureKind,

@@ -1,6 +1,8 @@
 using ArcProbe.Adapters.Gdb;
+using ArcProbe.Adapters.Ghidra;
 using ArcProbe.Adapters.Processes;
 using ArcProbe.Adapters.Rizin;
+using ArcProbe.Application.Caching;
 using ArcProbe.Application.UseCases;
 using ArcProbe.Application.Workspace;
 using ArcProbe.Domain.Contracts;
@@ -120,9 +122,33 @@ public sealed class ApplicationServices
         return CreateProduction(
             profile,
             baseVfs,
-            tools => CreateRizinStaticAnalyzer(tools, runner),
+            tools => CreateProductionStaticAnalyzer(profile, tools, runner),
             processSessionFactory,
             ipsReader);
+    }
+
+    private static IStaticAnalyzer CreateProductionStaticAnalyzer(
+        WorkspaceProfile profile,
+        ExternalToolPaths tools,
+        IExternalProcessRunner processRunner)
+    {
+        var baseAnalyzer = CreateRizinStaticAnalyzer(tools, processRunner);
+        GhidraHeadlessAdapter? ghidraAdapter = null;
+        if (!string.IsNullOrWhiteSpace(tools.GhidraHeadlessBat))
+        {
+            var cache = new AnalysisCacheStore(profile.Paths.CacheDir);
+            ghidraAdapter = new GhidraHeadlessAdapter(
+                tools.GhidraHeadlessBat,
+                processRunner,
+                cache,
+                cacheDirectory: profile.Paths.CacheDir);
+        }
+
+        return new GhidraAugmentedStaticAnalyzer(
+            baseAnalyzer,
+            ghidraAdapter,
+            profile.Paths.CacheDir,
+            profile.Paths.SchemaDir);
     }
 
     private static IDynamicProbe CreateDynamicProbe(

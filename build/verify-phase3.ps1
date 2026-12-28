@@ -256,6 +256,21 @@ try {
             Filter = 'FullyQualifiedName~ArcProbe.Application.Tests.Caching.AnalysisCacheStoreTests'
         },
         [pscustomobject] @{
+            Name = 'Ghidra MCP composition tests'
+            ProjectPath = Join-Path $repoRoot 'tests\ArcProbe.Application.Tests\ArcProbe.Application.Tests.csproj'
+            Filter = 'FullyQualifiedName~ArcProbe.Application.Tests.Composition.GhidraMcpCompositionTests'
+        },
+        [pscustomobject] @{
+            Name = 'GDB cleanup tests'
+            ProjectPath = Join-Path $repoRoot 'tests\ArcProbe.Dynamic.Tests\ArcProbe.Dynamic.Tests.csproj'
+            Filter = 'FullyQualifiedName~ArcProbe.Dynamic.Tests.GdbOneShotProbeTests'
+        },
+        [pscustomobject] @{
+            Name = 'Dynamic probe use-case cleanup tests'
+            ProjectPath = Join-Path $repoRoot 'tests\ArcProbe.Application.Tests\ArcProbe.Application.Tests.csproj'
+            Filter = 'FullyQualifiedName~ArcProbe.Application.Tests.UseCases.CaptureDynamicProbeUseCaseTests'
+        },
+        [pscustomobject] @{
             Name = 'ExpHeap parser tests'
             ProjectPath = Join-Path $repoRoot 'tests\ArcProbe.Dynamic.Tests\ArcProbe.Dynamic.Tests.csproj'
             Filter = 'FullyQualifiedName~ArcProbe.Dynamic.Tests.Heap.ExpHeapParserTests'
@@ -274,7 +289,7 @@ try {
             -ResultsRoot $resultsRoot
     }
 
-    $successMessage = 'PASS: Phase 1 license audit, Release solution tests, MCP stdio/SSE and JSON-RPC checks, Ghidra cache checks, ExpHeap checks, and MOD save-gate checks succeeded.'
+    $successMessage = 'PASS: Phase 1 license audit, Release solution tests, MCP stdio/SSE and JSON-RPC checks, Ghidra cache/MCP composition checks, GDB cleanup checks, ExpHeap checks, and MOD save-gate checks succeeded.'
 }
 catch {
     $failure = $_.Exception.Message

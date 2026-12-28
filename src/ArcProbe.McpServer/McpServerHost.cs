@@ -239,9 +239,10 @@ public sealed class McpServerHost
             if (!TryReadRequest(
                     document.RootElement,
                     out var request,
-                    out var invalidRequest))
+                    out var invalidRequest,
+                    out var shouldRespondToInvalidRequest))
             {
-                return invalidRequest;
+                return shouldRespondToInvalidRequest ? invalidRequest : null;
             }
 
             try
@@ -272,15 +273,21 @@ public sealed class McpServerHost
     private static bool TryReadRequest(
         JsonElement root,
         out JsonRpcRequest? request,
-        out JsonRpcResponse invalidRequest)
+        out JsonRpcResponse invalidRequest,
+        out bool shouldRespondToInvalidRequest)
     {
         request = null;
         invalidRequest = null!;
+        shouldRespondToInvalidRequest = false;
         if (root.ValueKind != JsonValueKind.Object)
         {
+            shouldRespondToInvalidRequest = true;
             invalidRequest = InvalidRequest(id: null, "A JSON-RPC request must be an object.");
             return false;
         }
+
+        var hasId = root.TryGetProperty("id", out var rawId);
+        shouldRespondToInvalidRequest = hasId;
 
         var propertyNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in root.EnumerateObject())
@@ -292,7 +299,6 @@ public sealed class McpServerHost
             }
         }
 
-        var hasId = root.TryGetProperty("id", out var rawId);
         JsonElement? responseId = null;
         if (hasId && IsValidId(rawId.ValueKind))
         {

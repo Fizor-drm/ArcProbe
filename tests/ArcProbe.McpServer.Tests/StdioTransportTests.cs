@@ -17,6 +17,7 @@ public sealed class StdioTransportTests
             """{"jsonrpc":"2.0","method":"notifications/initialized"}""",
             """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""",
             """{"jsonrpc":"2.0","id":"call","method":"tools/call","params":{"name":"arcprobe_xref_query","arguments":{"queryId":"42","domain":"battle_command"}}}""",
+            """{"jsonrpc":"2.0","method":"tools/list","params":true}""",
             "not-json",
         ]) + "\n";
         await using var input = new MemoryStream(Encoding.UTF8.GetBytes(inputText));

@@ -120,6 +120,35 @@ public sealed class McpProtocolContractTests
         }
     }
 
+    [Theory]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"params\":true}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"method\":\"tools/call\"}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"method\":7,\"params\":[]}")]
+    public async Task InvalidNotificationsProduceNoResponse(string message)
+    {
+        var fixture = TransportFixture.Create();
+
+        var response = await fixture.Host.HandleAsync(
+            message,
+            fixture.Host.CreateSession(),
+            CancellationToken.None);
+
+        Assert.Null(response);
+    }
+
+    [Fact]
+    public async Task InvalidRequestWithAnIdStillProducesAJsonRpcError()
+    {
+        var fixture = TransportFixture.Create();
+
+        var response = await SendAsync(
+            fixture.Host,
+            fixture.Host.CreateSession(),
+            "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/list\",\"params\":true}");
+
+        AssertError(response, 21, JsonRpcErrorCodes.InvalidRequest);
+    }
+
     [Fact]
     public async Task MethodNotFoundAndInvalidParamsUseDistinctJsonRpcErrors()
     {

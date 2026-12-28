@@ -7,6 +7,7 @@ namespace ArcProbe.Integrations.Save;
 
 public sealed class ModEditorSaveLintGate
 {
+    public const string UnknownFailureCode = "L5-SAVE-GATE-001";
     private static readonly IReadOnlyVfs MissingTargetVfs = new MissingTargetVfsReader();
     private static readonly HashSet<string> EnvironmentFailureCodes = new(StringComparer.Ordinal)
     {
@@ -41,13 +42,23 @@ public sealed class ModEditorSaveLintGate
             ArgumentException.ThrowIfNullOrWhiteSpace(request.IpsPath, nameof(request.IpsPath));
         }
 
-        var lintResult = await _lintWorkspace.ExecuteAsync(
-            new LintWorkspaceRequest(
-                request.ProfilePath,
-                request.TargetArchivePath,
-                request.IpsPath),
-            MissingTargetVfs,
-            cancellationToken);
+        DiagnosticResult lintResult;
+        try
+        {
+            lintResult = await _lintWorkspace.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    request.ProfilePath,
+                    request.TargetArchivePath,
+                    request.IpsPath),
+                MissingTargetVfs,
+                cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            return new SaveLintDecision(
+                SaveLintDecisionKind.EnvironmentFailure,
+                [UnknownFailure(exception)]);
+        }
 
         return new SaveLintDecision(Classify(lintResult), lintResult.Diagnostics);
     }
@@ -67,6 +78,15 @@ public sealed class ModEditorSaveLintGate
     private static bool IsEnvironmentFailure(Diagnostic diagnostic) =>
         diagnostic.Severity == DiagnosticSeverity.Error &&
         EnvironmentFailureCodes.Contains(diagnostic.Code);
+
+    private static Diagnostic UnknownFailure(Exception exception) =>
+        new(
+            UnknownFailureCode,
+            DiagnosticSeverity.Error,
+            "MOD editor save transaction",
+            "workspace lint returns a typed result before the save is allowed",
+            $"{exception.GetType().Name} escaped without a typed DiagnosticResult.",
+            "Inspect the workspace lint failure, correct the environment, and retry the save.");
 
     private sealed class MissingTargetVfsReader : IReadOnlyVfs
     {

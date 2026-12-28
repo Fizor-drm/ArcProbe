@@ -97,6 +97,34 @@ public sealed class ModEditorSaveLintGateTests
     }
 
     [Fact]
+    public async Task CheckAsyncTurnsAnUnknownLintExceptionIntoAStableEnvironmentFailure()
+    {
+        var useCase = new LintWorkspaceUseCase(
+            new FailingWorkspaceLoader(
+                new InvalidProgramException("Synthetic unknown lint failure.")),
+            []);
+        var gate = new ModEditorSaveLintGate(useCase);
+
+        await WithTargetArchiveAsync(async archivePath =>
+        {
+            var request = CreateRequest(archivePath, "transaction-unknown");
+            var first = await gate.CheckAsync(request, CancellationToken.None);
+            var second = await gate.CheckAsync(request, CancellationToken.None);
+
+            Assert.Equal(SaveLintDecisionKind.EnvironmentFailure, first.Kind);
+            Assert.Equal(first.Kind, second.Kind);
+            Assert.Equal(first.Diagnostics, second.Diagnostics);
+            var diagnostic = Assert.Single(first.Diagnostics);
+            Assert.Equal(ModEditorSaveLintGate.UnknownFailureCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+            Assert.Contains(
+                "InvalidProgramException",
+                diagnostic.Actual,
+                StringComparison.Ordinal);
+        });
+    }
+
+    [Fact]
     public async Task CheckAsyncForwardsOptionalIpsPathToLintWorkspace()
     {
         string? capturedIpsPath = null;

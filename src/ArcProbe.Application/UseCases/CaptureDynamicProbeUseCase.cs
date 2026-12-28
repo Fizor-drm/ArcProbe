@@ -1,6 +1,7 @@
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.DynamicProbe;
 
 namespace ArcProbe.Application.UseCases;
 
@@ -94,12 +95,45 @@ public sealed class CaptureDynamicProbeUseCase
 
     private static ProbeCaptureResult Failure(ProbeSpec spec, Exception exception)
     {
-        var diagnostic = UseCaseDiagnostics.Map(exception, Operation);
+        var diagnostics = new List<Diagnostic>();
+        if (exception is AggregateException aggregateException)
+        {
+            var flattened = aggregateException.Flatten().InnerExceptions;
+            var primaryFailure = flattened.FirstOrDefault(
+                inner => inner is not GdbOneShotProbeException);
+            if (primaryFailure is not null)
+            {
+                diagnostics.Add(UseCaseDiagnostics.Map(primaryFailure, Operation));
+            }
+
+            foreach (var cleanupFailure in flattened.OfType<GdbOneShotProbeException>())
+            {
+                diagnostics.AddRange(cleanupFailure.Diagnostics);
+            }
+
+            if (diagnostics.Count == 0)
+            {
+                diagnostics.Add(UseCaseDiagnostics.Map(exception, Operation));
+            }
+        }
+        else if (exception is GdbOneShotProbeException probeException)
+        {
+            diagnostics.Add(UseCaseDiagnostics.Map(
+                probeException.CleanupFailure ??
+                    new InvalidOperationException("GDB cleanup did not complete cleanly."),
+                Operation));
+            diagnostics.AddRange(probeException.Diagnostics);
+        }
+        else
+        {
+            diagnostics.Add(UseCaseDiagnostics.Map(exception, Operation));
+        }
+
         return new ProbeCaptureResult(
             spec.TargetAddress,
             symbolName: null,
             detachedCleanly: false,
             hits: [],
-            diagnostics: [diagnostic]);
+            diagnostics: diagnostics);
     }
 }

@@ -19,7 +19,9 @@ public sealed record MockGdbMiServerOptions(
     MockGdbMiScenario Scenario,
     bool AcknowledgeDetach = true,
     bool FailTargetSelection = false,
-    bool FailProcessTermination = false);
+    bool FailProcessTermination = false,
+    bool FailBreakInsert = false,
+    bool FailBreakDelete = false);
 
 public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisposable
 {
@@ -206,6 +208,15 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
         }
         else if (command.StartsWith("-break-insert ", StringComparison.Ordinal))
         {
+            if (_options.FailBreakInsert)
+            {
+                await WriteAsync(
+                    output,
+                    $"{prefix}^error,msg=\"synthetic breakpoint insertion failure\"",
+                    cancellationToken);
+                return;
+            }
+
             var breakpointNumber = Interlocked.Increment(ref _nextBreakpointNumber);
             await WriteAsync(
                 output,
@@ -231,7 +242,12 @@ public sealed class MockGdbMiServer : IExternalProcessSessionFactory, IAsyncDisp
         }
         else if (command == "-break-delete")
         {
-            await WriteAsync(output, $"{prefix}^done", cancellationToken);
+            await WriteAsync(
+                output,
+                _options.FailBreakDelete
+                    ? $"{prefix}^error,msg=\"synthetic breakpoint deletion failure\""
+                    : $"{prefix}^done",
+                cancellationToken);
         }
         else if (command == "-target-detach")
         {

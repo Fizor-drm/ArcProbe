@@ -128,15 +128,18 @@ public sealed class GdbOneShotProbe : IDynamicProbe
         }
 
         AppendCleanupDiagnostics(diagnostics);
+        var cleanupIsUnhealthy =
+            cleanupFailure is not null ||
+            (_adapter.CleanupAttempted && !_adapter.DetachedCleanly);
 
         if (callerCancellation is not null)
         {
-            if (cleanupFailure is not null)
+            if (cleanupIsUnhealthy)
             {
                 throw new AggregateException(
                     "Capture cancellation completed, but GDB cleanup failed.",
                     callerCancellation,
-                    cleanupFailure);
+                    CreateCleanupFailure("GDB cleanup failed after capture cancellation.", cleanupFailure, diagnostics));
             }
 
             throw new OperationCanceledException(
@@ -147,12 +150,12 @@ public sealed class GdbOneShotProbe : IDynamicProbe
 
         if (operationFailure is not null)
         {
-            if (cleanupFailure is not null)
+            if (cleanupIsUnhealthy)
             {
                 throw new AggregateException(
                     "GDB capture and cleanup both failed.",
                     operationFailure,
-                    cleanupFailure);
+                    CreateCleanupFailure("GDB cleanup failed after capture failure.", cleanupFailure, diagnostics));
             }
 
             ExceptionDispatchInfo.Capture(operationFailure).Throw();
@@ -160,7 +163,7 @@ public sealed class GdbOneShotProbe : IDynamicProbe
 
         if (cleanupFailure is not null)
         {
-            throw new InvalidOperationException("GDB cleanup failed after capture.", cleanupFailure);
+            throw CreateCleanupFailure("GDB cleanup failed after capture.", cleanupFailure, diagnostics);
         }
 
         return new ProbeCaptureResult(
@@ -455,7 +458,12 @@ public sealed class GdbOneShotProbe : IDynamicProbe
                 "Inspect the emulator connection and GDB process before retrying."));
         }
 
-        if (!_adapter.DetachedCleanly)
+        if (!_adapter.CleanupAttempted)
+        {
+            return;
+        }
+
+        if (!_adapter.DetachAcknowledged)
         {
             diagnostics.Add(CreateDiagnostic(
                 "GDB_DETACH_FAILED",
@@ -465,7 +473,23 @@ public sealed class GdbOneShotProbe : IDynamicProbe
                 "No successful detach result was received.",
                 "Verify that the emulator target has stopped before continuing."));
         }
+        else if (!_adapter.DetachedCleanly)
+        {
+            diagnostics.Add(CreateDiagnostic(
+                "GDB_CLEANUP_FAILED",
+                DiagnosticSeverity.Error,
+                "GDB/MI cleanup",
+                "Breakpoint deletion, target detach, and process termination",
+                "One or more GDB cleanup operations did not complete successfully.",
+                "Inspect the GDB cleanup diagnostics and restart the target before retrying."));
+        }
     }
+
+    private static GdbOneShotProbeException CreateCleanupFailure(
+        string message,
+        Exception? cleanupFailure,
+        IReadOnlyList<Diagnostic> diagnostics) =>
+        new(message, cleanupFailure, diagnostics);
 
     private static int ReadBreakpointNumber(GdbMiResponse response, string description)
     {

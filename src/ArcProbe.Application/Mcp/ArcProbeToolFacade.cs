@@ -620,7 +620,7 @@ public sealed class ArcProbeToolFacade
                         "decompile": {
                           "type": "boolean",
                           "default": false,
-                          "description": "Include Ghidra C pseudocode when available."
+                          "description": "Include Ghidra C pseudocode; requires externalTools.ghidraHeadlessBat."
                         }
                       },
                       "required": ["virtualAddress"],

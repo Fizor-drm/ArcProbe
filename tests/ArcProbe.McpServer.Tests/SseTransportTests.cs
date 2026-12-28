@@ -43,6 +43,10 @@ public sealed class SseTransportTests
         await PostAsync(
             client,
             endpointUri,
+            """{"jsonrpc":"2.0","method":"tools/list","params":true}""");
+        await PostAsync(
+            client,
+            endpointUri,
             """{"jsonrpc":"2.0","id":2,"method":"tools/list"}""");
         var list = await ReadEventAsync(reader);
         Assert.Equal(2, JsonDocument.Parse(list.Data).RootElement.GetProperty("id").GetInt32());
