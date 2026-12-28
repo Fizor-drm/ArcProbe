@@ -39,64 +39,129 @@ public sealed class Level5Arc0Directory : IArchiveDirectory
         ArgumentException.ThrowIfNullOrWhiteSpace(archivePath);
         cancellationToken.ThrowIfCancellationRequested();
         var fullPath = Path.GetFullPath(archivePath);
-        await using var stream = new FileStream(
-            fullPath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite,
-            bufferSize: 4096,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(
+                fullPath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite,
+                bufferSize: 4096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (FileNotFoundException)
+        {
+            throw;
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw;
+        }
+        catch (IOException exception)
+        {
+            throw Failure(
+                "header",
+                0,
+                $"Opening the archive for header validation failed: {exception.Message}",
+                exception);
+        }
 
-        var headerBytes = new byte[HeaderLength];
-        await stream.ReadExactlyAsync(headerBytes, cancellationToken);
-        var header = ParseHeader(headerBytes, stream.Length);
-        cancellationToken.ThrowIfCancellationRequested();
+        await using (stream)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            long archiveLength;
+            try
+            {
+                archiveLength = stream.Length;
+            }
+            catch (IOException exception)
+            {
+                throw Failure(
+                    "header",
+                    0,
+                    $"Reading the archive length for header validation failed: {exception.Message}",
+                    exception);
+            }
 
-        var directoryTable = await ReadTableAsync(
-            stream,
-            "directory-table",
-            header.DirectoryTable,
-            header.DirectoryHashTable,
-            cancellationToken);
-        var directoryHashTable = await ReadTableAsync(
-            stream,
-            "directory-hash-table",
-            header.DirectoryHashTable,
-            header.FileTable,
-            cancellationToken);
-        var fileTable = await ReadTableAsync(
-            stream,
-            "file-table",
-            header.FileTable,
-            header.NameTable,
-            cancellationToken);
-        var nameTable = await ReadTableAsync(
-            stream,
-            "name-table",
-            header.NameTable,
-            header.DataOffset,
-            cancellationToken);
+            if (archiveLength < HeaderLength)
+            {
+                throw Failure(
+                    "header",
+                    0,
+                    $"The header is truncated at {archiveLength} bytes; {HeaderLength} are required.");
+            }
 
-        ValidateDecodedSizes(
-            header,
-            directoryTable,
-            directoryHashTable,
-            fileTable,
-            nameTable);
-        var directoryRows = ParseDirectoryRows(header, directoryTable);
-        var fileRows = ParseFileRows(header, fileTable);
-        var fileOwners = ValidateDirectoryFileRanges(header, directoryRows, fileRows);
-        var parsedDirectories = ParseDirectoryNamesAndHashes(
-            header,
-            directoryRows,
-            nameTable,
-            out var directoryPaths);
-        ValidateAuxiliaryDirectoryHashes(
-            header,
-            directoryRows,
-            directoryHashTable,
-            parsedDirectories);
-        var entries = ParseFileNamesAndPayloads(
+            var headerBytes = new byte[HeaderLength];
+            try
+            {
+                await stream.ReadExactlyAsync(headerBytes, cancellationToken);
+            }
+            catch (EndOfStreamException exception)
+            {
+                throw Failure(
+                    "header",
+                    0,
+                    "The archive header is truncated before its required 72 bytes.",
+                    exception);
+            }
+            catch (IOException exception)
+            {
+                throw Failure(
+                    "header",
+                    0,
+                    $"Reading the archive header failed: {exception.Message}",
+                    exception);
+            }
+
+            var header = ParseHeader(headerBytes, archiveLength);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var directoryTable = await ReadTableAsync(
+                stream,
+                "directory-table",
+                header.DirectoryTable,
+                header.DirectoryHashTable,
+                cancellationToken);
+            var directoryHashTable = await ReadTableAsync(
+                stream,
+                "directory-hash-table",
+                header.DirectoryHashTable,
+                header.FileTable,
+                cancellationToken);
+            var fileTable = await ReadTableAsync(
+                stream,
+                "file-table",
+                header.FileTable,
+                header.NameTable,
+                cancellationToken);
+            var nameTable = await ReadTableAsync(
+                stream,
+                "name-table",
+                header.NameTable,
+                header.DataOffset,
+                cancellationToken);
+
+            ValidateDecodedSizes(
+                header,
+                directoryTable,
+                directoryHashTable,
+                fileTable,
+                nameTable);
+            var directoryRows = ParseDirectoryRows(header, directoryTable);
+            var fileRows = ParseFileRows(header, fileTable);
+            var fileOwners = ValidateDirectoryFileRanges(header, directoryRows, fileRows);
+            var parsedDirectories = ParseDirectoryNamesAndHashes(
+                header,
+                directoryRows,
+                nameTable,
+                out var directoryPaths);
+            ValidateAuxiliaryDirectoryHashes(
+                header,
+                directoryRows,
+                directoryHashTable,
+                parsedDirectories);
+            var entries = ParseFileNamesAndPayloads(
             header,
             directoryRows,
             fileRows,
@@ -104,13 +169,19 @@ public sealed class Level5Arc0Directory : IArchiveDirectory
             parsedDirectories,
             directoryPaths,
             nameTable);
-        ValidatePayloadOverlap(header, fileRows);
+            ValidatePayloadOverlap(header, fileRows);
 
-        var paths = entries.Keys.Order(StringComparer.Ordinal).ToArray();
-        return new Level5Arc0Directory(
-            fullPath,
-            entries,
-            Array.AsReadOnly(paths));
+            var paths = entries.Keys.Order(StringComparer.Ordinal).ToArray();
+            return new Level5Arc0Directory(
+                fullPath,
+                entries,
+                Array.AsReadOnly(paths));
+        }
+    }
+
+    internal static void ValidateHeader(ReadOnlySpan<byte> header, long archiveLength)
+    {
+        _ = ParseHeader(header, archiveLength);
     }
 
     public Task<Stream> OpenReadAsync(
@@ -156,6 +227,14 @@ public sealed class Level5Arc0Directory : IArchiveDirectory
 
     private static Header ParseHeader(ReadOnlySpan<byte> header, long archiveLength)
     {
+        if (header.Length < HeaderLength)
+        {
+            throw Failure(
+                "header",
+                0,
+                $"The header contains {header.Length} bytes; {HeaderLength} are required.");
+        }
+
         if (archiveLength < HeaderLength)
         {
             throw Failure("header", 0, $"The header is truncated at {archiveLength} bytes; {HeaderLength} are required.");
@@ -265,13 +344,14 @@ public sealed class Level5Arc0Directory : IArchiveDirectory
             archiveLength);
     }
 
-    private static async Task<byte[]> ReadTableAsync(
-        FileStream stream,
+    internal static async Task<byte[]> ReadTableAsync(
+        Stream stream,
         string tableName,
         uint offset,
         uint nextOffset,
         CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var regionLength = checked((long)nextOffset - offset);
         if (regionLength > MaximumIndexBytes)
         {
@@ -287,8 +367,28 @@ public sealed class Level5Arc0Directory : IArchiveDirectory
         }
 
         var encoded = new byte[checked((int)regionLength)];
-        stream.Position = offset;
-        await stream.ReadExactlyAsync(encoded, cancellationToken);
+        try
+        {
+            stream.Position = offset;
+            await stream.ReadExactlyAsync(encoded, cancellationToken).ConfigureAwait(false);
+        }
+        catch (EndOfStreamException exception)
+        {
+            throw Failure(
+                tableName,
+                offset,
+                $"The encoded {tableName} region is truncated before the declared table boundary.",
+                exception);
+        }
+        catch (IOException exception)
+        {
+            throw Failure(
+                tableName,
+                offset,
+                $"Reading the encoded {tableName} region failed: {exception.Message}",
+                exception);
+        }
+
         cancellationToken.ThrowIfCancellationRequested();
         return DecodeTable(encoded, tableName, offset, cancellationToken);
     }
@@ -609,7 +709,7 @@ public sealed class Level5Arc0Directory : IArchiveDirectory
                 throw Failure(
                     "directory-table",
                     header.DirectoryTable,
-                    $"Directory CRC32 at row {index} does not match the normalized CP932 path bytes.");
+                    $"Directory CRC32 at row {index} does not match the stored directory-name CP932 bytes.");
             }
 
             directoryPaths[index] = normalizedName;

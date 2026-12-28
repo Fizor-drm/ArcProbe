@@ -128,6 +128,73 @@ public sealed class Level5Arc0DirectoryTests
     }
 
     [Fact]
+    public async Task OpenAsyncMapsTruncatedHeaderToTypedArchiveBoundary()
+    {
+        var bytes = new Level5Arc0ArchiveBuilder()
+            .AddFile("a", "one.bin", [0x01])
+            .Build();
+        await using var archive = await TemporaryArchive.CreateAsync(bytes[..40]);
+
+        var exception = await Assert.ThrowsAsync<ArchiveFormatException>(() =>
+            Level5Arc0Directory.OpenAsync(archive.Path, CancellationToken.None));
+
+        Assert.Equal("header@0x0", exception.ToDiagnostic().Location);
+        Assert.Contains("truncated", exception.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ReadTableAsyncMapsEofToTypedArchiveBoundaryWithTableLocation()
+    {
+        await using var stream = new MemoryStream([0x00, 0x01, 0x02, 0x03]);
+
+        var exception = await Assert.ThrowsAsync<ArchiveFormatException>(() =>
+            Level5Arc0Directory.ReadTableAsync(
+                stream,
+                "file-table",
+                0x48,
+                0x50,
+                CancellationToken.None));
+
+        Assert.Equal("file-table@0x48", exception.ToDiagnostic().Location);
+        Assert.Contains("file-table", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("truncated", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.IsType<EndOfStreamException>(exception.InnerException);
+    }
+
+    [Fact]
+    public async Task ReadTableAsyncMapsIoFailureToTypedArchiveBoundaryWithTableLocation()
+    {
+        await using var stream = new FailingPositionStream();
+
+        var exception = await Assert.ThrowsAsync<ArchiveFormatException>(() =>
+            Level5Arc0Directory.ReadTableAsync(
+                stream,
+                "name-table",
+                0x60,
+                0x68,
+                CancellationToken.None));
+
+        Assert.Equal("name-table@0x60", exception.ToDiagnostic().Location);
+        Assert.Contains("name-table", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("failed", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.IsType<IOException>(exception.InnerException);
+    }
+
+    [Fact]
+    public async Task OpenAsyncPreservesPreCancellationBeforeArchiveBoundaryMapping()
+    {
+        var bytes = new Level5Arc0ArchiveBuilder()
+            .AddFile("a", "one.bin", [0x01])
+            .Build();
+        await using var archive = await TemporaryArchive.CreateAsync(bytes);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Level5Arc0Directory.OpenAsync(archive.Path, cancellation.Token));
+    }
+
+    [Fact]
     public async Task OpenAsyncRejectsDirectoryRowHashOrderingViolation()
     {
         var bytes = new Level5Arc0ArchiveBuilder()
@@ -307,6 +374,8 @@ public sealed class Level5Arc0DirectoryTests
         var exception = await AssertRejectedAsync(bytes);
 
         Assert.Contains("directory CRC32", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("stored directory-name", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("normalized CP932", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -425,5 +494,37 @@ public sealed class Level5Arc0DirectoryTests
             File.Delete(Path);
             return ValueTask.CompletedTask;
         }
+    }
+
+    private sealed class FailingPositionStream : Stream
+    {
+        public override bool CanRead => true;
+
+        public override bool CanSeek => true;
+
+        public override bool CanWrite => false;
+
+        public override long Length => 8;
+
+        public override long Position
+        {
+            get => 0;
+            set => throw new IOException("Synthetic table read failure.");
+        }
+
+        public override void Flush()
+        {
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) =>
+            throw new IOException("Synthetic table read failure.");
+
+        public override long Seek(long offset, SeekOrigin origin) =>
+            throw new IOException("Synthetic table read failure.");
+
+        public override void SetLength(long value) => throw new NotSupportedException();
+
+        public override void Write(byte[] buffer, int offset, int count) =>
+            throw new NotSupportedException();
     }
 }

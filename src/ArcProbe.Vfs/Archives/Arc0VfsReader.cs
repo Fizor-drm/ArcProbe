@@ -34,6 +34,7 @@ public sealed class Arc0VfsReader : IArchiveDirectory
         cancellationToken.ThrowIfCancellationRequested();
         var prefix = new byte[HeaderLength];
         var prefixLength = 0;
+        long archiveLength;
         await using (var stream = new FileStream(
                          archivePath,
                          FileMode.Open,
@@ -42,6 +43,7 @@ public sealed class Arc0VfsReader : IArchiveDirectory
                          bufferSize: 4096,
                          FileOptions.Asynchronous | FileOptions.SequentialScan))
         {
+            archiveLength = stream.Length;
             while (prefixLength < prefix.Length)
             {
                 var read = await stream.ReadAsync(
@@ -56,17 +58,54 @@ public sealed class Arc0VfsReader : IArchiveDirectory
             }
         }
 
-        if (prefixLength == HeaderLength &&
-            prefix.AsSpan(0, 4).SequenceEqual("ARC0"u8) &&
-            BinaryPrimitives.ReadUInt16LittleEndian(prefix.AsSpan(4, 2)) != 1)
+        if (prefixLength < HeaderLength)
         {
-            var directory = await Level5Arc0Directory.OpenAsync(archivePath, cancellationToken)
-                .ConfigureAwait(false);
-            return new Arc0VfsReader(directory);
+            var versionIsSynthetic = prefixLength >= 6 &&
+                BinaryPrimitives.ReadUInt16LittleEndian(prefix.AsSpan(4, 2)) == 1;
+            if (!versionIsSynthetic && prefixLength >= 6)
+            {
+                var directory = await Level5Arc0Directory.OpenAsync(archivePath, cancellationToken)
+                    .ConfigureAwait(false);
+                return new Arc0VfsReader(directory);
+            }
+
+            var shortArchive = await ReadAllBytesAsync(archivePath, cancellationToken).ConfigureAwait(false);
+            return new Arc0VfsReader(shortArchive);
         }
 
-        var archive = await ReadAllBytesAsync(archivePath, cancellationToken).ConfigureAwait(false);
-        return new Arc0VfsReader(archive);
+        try
+        {
+            Level5Arc0Directory.ValidateHeader(prefix, archiveLength);
+        }
+        catch (ArchiveFormatException headerException)
+        {
+            var versionIsSynthetic = prefix.AsSpan(0, 4).SequenceEqual("ARC0"u8) &&
+                BinaryPrimitives.ReadUInt16LittleEndian(prefix.AsSpan(4, 2)) == 1;
+            if (!versionIsSynthetic)
+            {
+                throw;
+            }
+
+            try
+            {
+                await SyntheticArchiveDirectory.ValidateFileAsync(
+                    "ARC0",
+                    archivePath,
+                    archiveLength,
+                    cancellationToken).ConfigureAwait(false);
+            }
+            catch (ArchiveFormatException)
+            {
+                throw headerException;
+            }
+
+            var archive = await ReadAllBytesAsync(archivePath, cancellationToken).ConfigureAwait(false);
+            return new Arc0VfsReader(archive);
+        }
+
+        var realDirectory = await Level5Arc0Directory.OpenAsync(archivePath, cancellationToken)
+            .ConfigureAwait(false);
+        return new Arc0VfsReader(realDirectory);
     }
 
     private static async Task<byte[]> ReadAllBytesAsync(

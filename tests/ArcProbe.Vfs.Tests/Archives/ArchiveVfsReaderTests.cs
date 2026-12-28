@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Text;
 using ArcProbe.Tests.Synthetic.Archives;
 using ArcProbe.Vfs.Archives;
@@ -77,8 +78,9 @@ public sealed class ArchiveVfsReaderTests
     [InlineData("XPCK", typeof(XpckVfsReader))]
     public async Task FactoryPreservesSyntheticPathBasedSelection(string magic, Type expectedType)
     {
+        var payload = Enumerable.Repeat((byte)0x44, 96).ToArray();
         var archive = new SyntheticArc0Builder(magic)
-            .AddFile("data/example.bin", [0x44])
+            .AddFile("data/example.bin", payload)
             .Build();
         var path = Path.Combine(
             Path.GetTempPath(),
@@ -92,7 +94,57 @@ public sealed class ArchiveVfsReaderTests
             await using var stream = await directory.OpenReadAsync("data/example.bin", CancellationToken.None);
             using var copy = new MemoryStream();
             await stream.CopyToAsync(copy);
-            Assert.Equal(new byte[] { 0x44 }, copy.ToArray());
+            Assert.Equal(payload, copy.ToArray());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task FactoryRejectsMalformedRealShapedArc0AtBoundedHeaderBoundary()
+    {
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("data", "example.bin", [0x44])
+            .Build();
+        BinaryPrimitives.WriteUInt32LittleEndian(archive.AsSpan(4, 4), 0x00010001u);
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-malformed-real-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(path, archive);
+        try
+        {
+            var exception = await Assert.ThrowsAsync<ArchiveFormatException>(() =>
+                ArchiveDirectoryFactory.OpenAsync(path, CancellationToken.None));
+
+            var diagnostic = exception.ToDiagnostic();
+            Assert.Equal("header@0x0", diagnostic.Location);
+            Assert.Contains("aligned", diagnostic.Actual, StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public async Task FactoryRoutesTruncatedRealShapedArc0ToTypedHeaderBoundary()
+    {
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("data", "example.bin", [0x44])
+            .Build();
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-truncated-real-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(path, archive[..40]);
+        try
+        {
+            var exception = await Assert.ThrowsAsync<ArchiveFormatException>(() =>
+                ArchiveDirectoryFactory.OpenAsync(path, CancellationToken.None));
+
+            Assert.Equal("header@0x0", exception.ToDiagnostic().Location);
+            Assert.Contains("truncated", exception.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
