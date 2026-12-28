@@ -5,6 +5,21 @@ public enum CfgBinFormat
     Unknown,
     T2b,
     Rdbn,
+    Level5,
+}
+
+public enum CfgBinTextEncoding
+{
+    Unknown,
+    ShiftJis,
+    Utf8,
+}
+
+public enum CfgBinHashVariant
+{
+    Unknown,
+    Crc32Standard,
+    Crc32Jam,
 }
 
 public sealed record CfgBinStructuralIssue(
@@ -23,6 +38,29 @@ public sealed record CfgBinPaddingRegion(
     string Kind,
     int Offset,
     ReadOnlyMemory<byte> Bytes);
+
+public sealed record CfgBinStringReference(
+    int Offset,
+    long Value);
+
+public sealed record CfgBinStringLayout(
+    int ValueTableOffset,
+    int ValueTableLength,
+    uint DeclaredValueCount,
+    int NameTableOffset,
+    int NameTableLength,
+    bool AllowsSharedSuffixes);
+
+public sealed record CfgBinChecksumMetadata(
+    int SectionOffset,
+    int SectionLength,
+    int RecordCount,
+    int NameTableOffset,
+    int NameTableLength);
+
+public sealed record CfgBinAlignmentBoundary(
+    string Name,
+    int Offset);
 
 public sealed record CfgBinParseStatus(
     bool HasValidHeader,
@@ -63,7 +101,12 @@ public sealed record CfgBinEntry
         IReadOnlyList<byte> descriptorBytes,
         IReadOnlyList<int> childIndexes,
         IReadOnlyList<uint> stringOffsets,
-        IReadOnlyList<byte> unknownBytes)
+        IReadOnlyList<byte> unknownBytes,
+        IReadOnlyList<CfgBinStringReference>? stringReferences = null,
+        int? descriptorOffset = null,
+        int? childIndexesOffset = null,
+        int? stringReferenceOffset = null,
+        int? unknownBytesOffset = null)
     {
         ArgumentNullException.ThrowIfNull(descriptorBytes);
         ArgumentNullException.ThrowIfNull(childIndexes);
@@ -81,10 +124,19 @@ public sealed record CfgBinEntry
         ChildIndexes = Array.AsReadOnly(childIndexes.ToArray());
         StringOffsets = Array.AsReadOnly(stringOffsets.ToArray());
         UnknownBytes = unknownBytes.ToArray();
-        DescriptorOffset = checked(recordOffset + 16);
-        ChildIndexesOffset = checked(DescriptorOffset + DescriptorBytes.Length);
-        StringReferenceOffset = checked(ChildIndexesOffset + (ChildIndexes.Count * sizeof(int)));
-        UnknownBytesOffset = checked(StringReferenceOffset + (StringOffsets.Count * sizeof(uint)));
+        DescriptorOffset = descriptorOffset ?? checked(recordOffset + 16);
+        ChildIndexesOffset = childIndexesOffset ?? checked(DescriptorOffset + DescriptorBytes.Length);
+        StringReferenceOffset = stringReferenceOffset ??
+            checked(ChildIndexesOffset + (ChildIndexes.Count * sizeof(int)));
+        UnknownBytesOffset = unknownBytesOffset ??
+            checked(StringReferenceOffset + (StringOffsets.Count * sizeof(uint)));
+        StringReferences = Array.AsReadOnly(
+            stringReferences?.ToArray() ??
+            StringOffsets
+                .Select((value, index) => new CfgBinStringReference(
+                    checked(StringReferenceOffset + (index * sizeof(uint))),
+                    value))
+                .ToArray());
     }
 
     public int Index { get; }
@@ -106,6 +158,8 @@ public sealed record CfgBinEntry
     public IReadOnlyList<int> ChildIndexes { get; }
 
     public IReadOnlyList<uint> StringOffsets { get; }
+
+    public IReadOnlyList<CfgBinStringReference> StringReferences { get; }
 
     public ReadOnlyMemory<byte> UnknownBytes { get; }
 
@@ -134,7 +188,13 @@ public sealed class CfgBinDocument
         IReadOnlyList<CfgBinEntry> entries,
         IReadOnlyList<CfgBinPaddingRegion> paddingRegions,
         IReadOnlyList<CfgBinUnknownRegion> unknownRegions,
-        IReadOnlyList<CfgBinStructuralIssue> structuralIssues)
+        IReadOnlyList<CfgBinStructuralIssue> structuralIssues,
+        CfgBinTextEncoding textEncoding = CfgBinTextEncoding.Unknown,
+        short? encodingId = null,
+        CfgBinHashVariant hashVariant = CfgBinHashVariant.Unknown,
+        CfgBinStringLayout? stringLayout = null,
+        CfgBinChecksumMetadata? checksum = null,
+        IReadOnlyList<CfgBinAlignmentBoundary>? alignmentBoundaries = null)
     {
         ArgumentNullException.ThrowIfNull(originalBytes);
         ArgumentNullException.ThrowIfNull(parseStatus);
@@ -158,11 +218,48 @@ public sealed class CfgBinDocument
         PaddingRegions = Array.AsReadOnly(paddingRegions.ToArray());
         UnknownRegions = Array.AsReadOnly(unknownRegions.ToArray());
         StructuralIssues = Array.AsReadOnly(structuralIssues.ToArray());
+        TextEncoding = textEncoding;
+        EncodingId = encodingId;
+        HashVariant = hashVariant;
+        StringLayout = stringLayout ?? new CfgBinStringLayout(
+            stringTableOffset,
+            stringTableLength,
+            0,
+            0,
+            0,
+            AllowsSharedSuffixes: false);
+        Checksum = checksum;
+        AlignmentBoundaries = Array.AsReadOnly(
+            alignmentBoundaries?.ToArray() ??
+            [
+                new CfgBinAlignmentBoundary("entry region start", entryRegionOffset),
+                new CfgBinAlignmentBoundary(
+                    "entry region end",
+                    checked(entryRegionOffset + entryRegionLength)),
+                new CfgBinAlignmentBoundary("string table start", stringTableOffset),
+                new CfgBinAlignmentBoundary(
+                    "string table end",
+                    checked(stringTableOffset + stringTableLength)),
+                new CfgBinAlignmentBoundary("footer start", footerOffset),
+                new CfgBinAlignmentBoundary("file length", originalBytes.Length),
+            ]);
     }
 
     public ReadOnlyMemory<byte> OriginalBytes { get; }
 
     public CfgBinFormat Format { get; }
+
+    public CfgBinTextEncoding TextEncoding { get; }
+
+    public short? EncodingId { get; }
+
+    public CfgBinHashVariant HashVariant { get; }
+
+    public CfgBinStringLayout StringLayout { get; }
+
+    public CfgBinChecksumMetadata? Checksum { get; }
+
+    public IReadOnlyList<CfgBinAlignmentBoundary> AlignmentBoundaries { get; }
 
     public ushort Version { get; }
 
@@ -215,6 +312,7 @@ internal static class CfgBinDiagnosticFormatting
     {
         CfgBinFormat.T2b => "L5-T2B",
         CfgBinFormat.Rdbn => "L5-RDBN",
+        CfgBinFormat.Level5 => "L5-CFG-LEVEL5",
         _ => "L5-CFGBIN",
     };
 }

@@ -8,6 +8,7 @@ public static class StringTableValidator
     private static readonly UTF8Encoding StrictUtf8 = new(
         encoderShouldEmitUTF8Identifier: false,
         throwOnInvalidBytes: true);
+    private static readonly Encoding StrictShiftJis = CreateStrictShiftJis();
 
     public static IReadOnlyList<Diagnostic> Validate(
         CfgBinDocument document,
@@ -20,12 +21,16 @@ public static class StringTableValidator
         var table = document.StringTableBytes.Span;
         foreach (var entry in document.Entries.OrderBy(entry => entry.Index))
         {
-            for (var referenceIndex = 0; referenceIndex < entry.StringOffsets.Count; referenceIndex++)
+            foreach (var reference in entry.StringReferences)
             {
-                var tableOffset = entry.StringOffsets[referenceIndex];
-                var referenceOffset = checked(
-                    entry.StringReferenceOffset + (referenceIndex * sizeof(uint)));
-                if (tableOffset >= (uint)table.Length)
+                var tableOffset = reference.Value;
+                var referenceOffset = reference.Offset;
+                if (tableOffset == -1)
+                {
+                    continue;
+                }
+
+                if (tableOffset < 0 || tableOffset >= table.Length)
                 {
                     diagnostics.Add(new Diagnostic(
                         CfgBinDiagnosticFormatting.Prefix(document.Format) + "-STRING-001",
@@ -38,7 +43,7 @@ public static class StringTableValidator
                 }
 
                 var offset = (int)tableOffset;
-                if (offset > 0 && table[offset - 1] != 0)
+                if (!document.StringLayout.AllowsSharedSuffixes && offset > 0 && table[offset - 1] != 0)
                 {
                     diagnostics.Add(new Diagnostic(
                         CfgBinDiagnosticFormatting.Prefix(document.Format) + "-STRING-001",
@@ -47,6 +52,21 @@ public static class StringTableValidator
                         "string offset immediately after a NUL boundary (or at offset 0)",
                         FormattableString.Invariant($"string offset 0x{tableOffset:X8} follows byte 0x{table[offset - 1]:X2}"),
                         "Reference the beginning of a NUL-delimited string rather than an interior byte."));
+                    continue;
+                }
+
+                if (document.StringLayout.AllowsSharedSuffixes &&
+                    offset > 0 &&
+                    table[offset - 1] != 0 &&
+                    !IsCharacterBoundary(table, offset, document.TextEncoding))
+                {
+                    diagnostics.Add(new Diagnostic(
+                        CfgBinDiagnosticFormatting.Prefix(document.Format) + "-STRING-001",
+                        DiagnosticSeverity.Error,
+                        CfgBinDiagnosticFormatting.Location(virtualPath, referenceOffset),
+                        "a shared string offset at an encoded-character boundary",
+                        FormattableString.Invariant($"string offset 0x{tableOffset:X8} splits an encoded character"),
+                        "Move the shared suffix offset to the first byte of an encoded character."));
                     continue;
                 }
 
@@ -64,20 +84,63 @@ public static class StringTableValidator
                 }
 
                 var encodedString = table.Slice(offset, terminator);
-                if (!IsValidUtf8(encodedString) && !IsValidShiftJis(encodedString))
+                if (!IsValidEncoding(document.TextEncoding, encodedString))
                 {
+                    var expectedEncoding = document.TextEncoding switch
+                    {
+                        CfgBinTextEncoding.ShiftJis => "valid CP932/Shift-JIS string bytes",
+                        CfgBinTextEncoding.Utf8 => "valid UTF-8 string bytes",
+                        _ => "valid UTF-8 or Shift-JIS string bytes",
+                    };
                     diagnostics.Add(new Diagnostic(
                         CfgBinDiagnosticFormatting.Prefix(document.Format) + "-STRING-001",
                         DiagnosticSeverity.Error,
                         CfgBinDiagnosticFormatting.Location(virtualPath, referenceOffset),
-                        "valid UTF-8 or Shift-JIS string bytes",
+                        expectedEncoding,
                         FormattableString.Invariant($"invalid byte sequence at string offset 0x{tableOffset:X8}"),
-                        "Re-encode the complete string as valid UTF-8 or Shift-JIS."));
+                        "Re-encode the complete string with the encoding declared by the CfgBin metadata."));
                 }
             }
         }
 
         return diagnostics;
+    }
+
+    private static bool IsValidEncoding(CfgBinTextEncoding encoding, ReadOnlySpan<byte> bytes)
+    {
+        try
+        {
+            switch (encoding)
+            {
+                case CfgBinTextEncoding.ShiftJis:
+                    _ = StrictShiftJis.GetCharCount(bytes);
+                    return true;
+                case CfgBinTextEncoding.Utf8:
+                    _ = StrictUtf8.GetCharCount(bytes);
+                    return true;
+                default:
+                    return IsValidUtf8(bytes) || IsValidShiftJis(bytes);
+            }
+        }
+        catch (DecoderFallbackException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsCharacterBoundary(
+        ReadOnlySpan<byte> table,
+        int offset,
+        CfgBinTextEncoding encoding)
+    {
+        var segmentStart = offset - 1;
+        while (segmentStart >= 0 && table[segmentStart] != 0)
+        {
+            segmentStart--;
+        }
+
+        segmentStart++;
+        return IsValidEncoding(encoding, table[segmentStart..offset]);
     }
 
     private static bool IsValidUtf8(ReadOnlySpan<byte> bytes)
@@ -122,5 +185,14 @@ public static class StringTableValidator
         }
 
         return true;
+    }
+
+    private static Encoding CreateStrictShiftJis()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        return Encoding.GetEncoding(
+            932,
+            EncoderFallback.ExceptionFallback,
+            DecoderFallback.ExceptionFallback);
     }
 }

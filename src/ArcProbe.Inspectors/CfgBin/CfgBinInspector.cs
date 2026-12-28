@@ -60,9 +60,21 @@ public sealed class CfgBinInspector : IInspector
 
     private static ICfgBinDocumentReader SelectReader(ReadOnlySpan<byte> bytes)
     {
+        if (bytes.Length >= 4 && bytes[..4].SequenceEqual("T2B\0"u8))
+        {
+            return new T2bDocumentReader();
+        }
+
         if (bytes.Length >= 4 && bytes[..4].SequenceEqual("RDBN"u8))
         {
-            return new RdbnDocumentReader();
+            return Level5CfgBinaryCodec.HasCompleteSyntheticRdbnContract(bytes)
+                ? new RdbnDocumentReader()
+                : new UnsupportedRdbnDocumentReader();
+        }
+
+        if (Level5CfgBinaryCodec.HasLayoutEvidence(bytes))
+        {
+            return new Level5DocumentReader();
         }
 
         return new T2bDocumentReader();
@@ -81,5 +93,16 @@ public sealed class CfgBinInspector : IInspector
     private sealed class RdbnDocumentReader : ICfgBinDocumentReader
     {
         public CfgBinDocument Parse(ReadOnlyMemory<byte> bytes) => new RdbnReader().Parse(bytes);
+    }
+
+    private sealed class Level5DocumentReader : ICfgBinDocumentReader
+    {
+        public CfgBinDocument Parse(ReadOnlyMemory<byte> bytes) => new Level5CfgBinaryCodec().Parse(bytes);
+    }
+
+    private sealed class UnsupportedRdbnDocumentReader : ICfgBinDocumentReader
+    {
+        public CfgBinDocument Parse(ReadOnlyMemory<byte> bytes) =>
+            new Level5CfgBinaryCodec().ParseUnsupportedRdbn(bytes);
     }
 }
