@@ -9,6 +9,7 @@ namespace ArcProbe.Application.UseCases;
 
 public sealed class LintWorkspaceUseCase
 {
+    public const string UnsupportedRealAssetSkipCode = "L5-LINT-SKIP-001";
     private const string Operation = "workspace lint";
     private readonly IWorkspaceLoader _workspaceLoader;
     private readonly IReadOnlyList<IInspector> _inspectors;
@@ -139,6 +140,16 @@ public sealed class LintWorkspaceUseCase
                 cancellationToken);
             foreach (var virtualPath in target.VirtualPaths)
             {
+                cancellationToken.ThrowIfCancellationRequested();
+                var skipDiagnostic = target.IsRealArchive
+                    ? CreateUnsupportedRealAssetSkip(virtualPath)
+                    : null;
+                if (skipDiagnostic is not null)
+                {
+                    diagnostics.Add(skipDiagnostic);
+                    continue;
+                }
+
                 await InspectPathAsync(
                     workspace,
                     overlay.Vfs,
@@ -235,9 +246,11 @@ public sealed class LintWorkspaceUseCase
             IArchiveDirectory archive = await ArchiveDirectoryFactory.OpenAsync(
                 targetPath,
                 cancellationToken);
+            var isRealArchive = archive is Arc0VfsReader { IsRealFormat: true };
             return new ResolvedLintTarget(
                 archive,
-                SelectArchivePaths(archive.VirtualPaths, scope));
+                SelectArchivePaths(archive.VirtualPaths, scope, isRealArchive),
+                isRealArchive);
         }
 
         var bytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
@@ -258,7 +271,8 @@ public sealed class LintWorkspaceUseCase
 
     private static IReadOnlyList<string> SelectArchivePaths(
         IReadOnlyList<string> paths,
-        string scope)
+        string scope,
+        bool isRealArchive)
     {
         var orderedPaths = paths
             .OrderBy(path => path, StringComparer.Ordinal)
@@ -269,7 +283,7 @@ public sealed class LintWorkspaceUseCase
         }
 
         var cfgBinPaths = orderedPaths
-            .Where(path => Path.GetFileName(path).EndsWith("cfg.bin", StringComparison.OrdinalIgnoreCase))
+            .Where(path => IsCfgCandidate(path, isRealArchive))
             .ToArray();
         if (scope == LintWorkspaceRequest.CfgScope || cfgBinPaths.Length > 0)
         {
@@ -292,6 +306,34 @@ public sealed class LintWorkspaceUseCase
         }
 
         return Array.AsReadOnly([virtualPath]);
+    }
+
+    private static bool IsCfgCandidate(string virtualPath, bool isRealArchive)
+    {
+        var suffix = isRealArchive ? ".cfg.bin" : "cfg.bin";
+        return virtualPath.EndsWith(suffix, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static Diagnostic? CreateUnsupportedRealAssetSkip(string virtualPath)
+    {
+        var (codec, extension) = virtualPath switch
+        {
+            _ when virtualPath.EndsWith(".xa", StringComparison.OrdinalIgnoreCase) => ("ANMC", ".xa"),
+            _ when virtualPath.EndsWith(".xi", StringComparison.OrdinalIgnoreCase) => ("IMGC", ".xi"),
+            _ => (string.Empty, string.Empty),
+        };
+        if (codec.Length == 0)
+        {
+            return null;
+        }
+
+        return new Diagnostic(
+            UnsupportedRealAssetSkipCode,
+            DiagnosticSeverity.Info,
+            virtualPath,
+            $"an informational skip for a real {extension} asset whose {codec} codec is synthetic-only",
+            $"Synthetic-only {codec} inspection was skipped for the real archive asset.",
+            $"Use the cfg or auto scope for migrated CFG assets until real {codec} support is available.");
     }
 
     private static string NormalizeScope(string? scope)
@@ -339,5 +381,6 @@ public sealed class LintWorkspaceUseCase
 
     private sealed record ResolvedLintTarget(
         IReadOnlyVfs Vfs,
-        IReadOnlyList<string> VirtualPaths);
+        IReadOnlyList<string> VirtualPaths,
+        bool IsRealArchive = false);
 }

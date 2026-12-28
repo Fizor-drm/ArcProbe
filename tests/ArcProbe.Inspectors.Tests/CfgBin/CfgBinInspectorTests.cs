@@ -23,6 +23,23 @@ public sealed class CfgBinInspectorTests
     }
 
     [Fact]
+    public async Task InspectAsyncReturnsNoDiagnosticsForValidRealLevel5Cfg()
+    {
+        var builder = new Level5CfgBinBuilder();
+        var stringOffset = builder.AddString("fixture-value");
+        var bytes = builder
+            .AddEntry(
+                "fixture-entry",
+                SyntheticLevel5CfgValue.String(stringOffset),
+                SyntheticLevel5CfgValue.Integer(7))
+            .Build();
+
+        var diagnostics = await InspectAsync(bytes);
+
+        Assert.Empty(diagnostics);
+    }
+
+    [Fact]
     public async Task InspectAsyncReportsOneAlignmentErrorForEveryUnpaddedLengthDelta()
     {
         for (var delta = 1; delta <= 15; delta++)

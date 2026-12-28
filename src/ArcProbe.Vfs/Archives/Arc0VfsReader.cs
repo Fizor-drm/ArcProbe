@@ -19,6 +19,8 @@ public sealed class Arc0VfsReader : IArchiveDirectory
 
     public IReadOnlyList<string> VirtualPaths => _directory.VirtualPaths;
 
+    public bool IsRealFormat => _directory is Level5Arc0Directory;
+
     public Task<Stream> OpenReadAsync(
         string virtualPath,
         CancellationToken cancellationToken)
