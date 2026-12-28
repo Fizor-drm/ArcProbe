@@ -34,8 +34,12 @@ public static class ArchiveDirectoryFactory
 
         if (magicLength == magic.Length && magic.AsSpan().SequenceEqual("XPCK"u8))
         {
-            var archive = await ReadAllBytesAsync(archivePath, cancellationToken).ConfigureAwait(false);
-            return new XpckVfsReader(archive);
+            return await XpckVfsReader.OpenAsync(archivePath, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (magicLength == magic.Length && magic.AsSpan().SequenceEqual("XFSP"u8))
+        {
+            return await XpckVfsReader.OpenAsync(archivePath, cancellationToken).ConfigureAwait(false);
         }
 
         if (magicLength == magic.Length && magic.AsSpan().SequenceEqual("ARC0"u8))
