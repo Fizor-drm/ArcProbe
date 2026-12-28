@@ -17,7 +17,8 @@ internal static class WorkspaceIpsOverlay
         IReadOnlyVfs baseVfs,
         string? ipsPath,
         Func<string, CancellationToken, Task<byte[]>> ipsReader,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyVfs? codeImageSourceVfs = null)
     {
         ArgumentNullException.ThrowIfNull(baseVfs);
         ArgumentNullException.ThrowIfNull(ipsReader);
@@ -31,7 +32,9 @@ internal static class WorkspaceIpsOverlay
                 []);
         }
 
-        var originalBytes = await ReadAllBytesAsync(baseVfs, cancellationToken);
+        var originalBytes = await ReadAllBytesAsync(
+            codeImageSourceVfs ?? baseVfs,
+            cancellationToken);
         if (originalBytes.Length == 0)
         {
             throw new InvalidDataException("IPS-FORMAT: The code image must not be empty when applying a patch.");

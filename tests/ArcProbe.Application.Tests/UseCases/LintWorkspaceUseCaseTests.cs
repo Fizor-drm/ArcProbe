@@ -344,8 +344,7 @@ public sealed class LintWorkspaceUseCaseTests
     [Fact]
     public async Task ExecuteRequestAutoScopeRecognizesStandaloneXfspWithoutInspectingSyntheticAssets()
     {
-        var workspace = UseCaseTestData.CreateWorkspace(
-            modCodeIpsPath: "synthetic/profile-code.ips");
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
         var archive = CreateRealXpckArchive(isXfsp: true);
         var archivePath = Path.Combine(
             Path.GetTempPath(),
@@ -354,15 +353,9 @@ public sealed class LintWorkspaceUseCaseTests
         try
         {
             var inspector = new RecordingInspector([]);
-            var ipsReadCount = 0;
             var useCase = new LintWorkspaceUseCase(
                 new FixtureWorkspaceLoader(workspace),
-                [inspector],
-                (_, _) =>
-                {
-                    ipsReadCount++;
-                    return Task.FromResult(Array.Empty<byte>());
-                });
+                [inspector]);
 
             var result = await useCase.ExecuteAsync(
                 new LintWorkspaceRequest(
@@ -373,7 +366,6 @@ public sealed class LintWorkspaceUseCaseTests
                 CancellationToken.None);
 
             Assert.Equal("PASS", result.Status);
-            Assert.Equal(0, ipsReadCount);
             Assert.Empty(result.Diagnostics);
             Assert.Empty(inspector.Contexts);
         }
@@ -441,27 +433,187 @@ public sealed class LintWorkspaceUseCaseTests
         }
     }
 
-    [Fact]
-    public async Task ExecuteRequestArchiveTargetDoesNotApplyProfileModCodeIpsFallback()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteRequestArchiveTargetUsesTargetCodeBinBeforeProfileFallback(bool useArc0)
     {
-        var workspace = UseCaseTestData.CreateWorkspace(
-            modCodeIpsPath: "synthetic/profile-code.ips");
-        var archive = new Level5XpckArchiveBuilder()
-            .AddFile("code.bin", [0x01, 0x02, 0x03, 0x04])
-            .AddFile("ui/layout.xa", [0x05])
-            .AddFile("ui/pack.pck", [0x06])
-            .Build();
+        var directory = Directory.CreateTempSubdirectory("arcprobe-lint-target-code-ips-");
         var archivePath = Path.Combine(
-            Path.GetTempPath(),
-            $"arcprobe-lint-archive-ips-fallback-{Guid.NewGuid():N}.xpck");
-        await File.WriteAllBytesAsync(archivePath, archive);
+            directory.FullName,
+            useArc0 ? "target.fa" : "target.xpck");
+        var fallbackPath = Path.Combine(directory.FullName, "profile-code.bin");
         try
         {
+            var archive = useArc0
+                ? new Level5Arc0ArchiveBuilder()
+                    .AddFile(string.Empty, "code.bin", [0x11, 0x12, 0x13, 0x14])
+                    .AddFile("data", "mixed.cfg.bin", CreateRealCfg())
+                    .Build()
+                : new Level5XpckArchiveBuilder()
+                    .AddFile("code.bin", [0x11, 0x12, 0x13, 0x14])
+                    .AddFile("data/mixed.cfg.bin", CreateRealCfg())
+                    .Build();
+            await File.WriteAllBytesAsync(archivePath, archive);
+            await File.WriteAllBytesAsync(fallbackPath, [0x81, 0x82, 0x83, 0x84]);
+            var workspace = UseCaseTestData.CreateWorkspace(
+                modCodeIpsPath: "synthetic/profile-code.ips",
+                vanillaCodeBinPath: fallbackPath);
+            var patchBytes = new SyntheticIpsBuilder()
+                .AddReplacement(1, [0xaa, 0xbb])
+                .Build();
+            var inspector = new RecordingInspector([]);
+            string? requestedIpsPath = null;
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()],
+                (path, _) =>
+                {
+                    requestedIpsPath = path;
+                    return Task.FromResult(patchBytes);
+                });
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AutoScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Equal("synthetic/profile-code.ips", requestedIpsPath);
+            Assert.Empty(result.Diagnostics);
+            var context = Assert.Single(inspector.Contexts);
+            Assert.Equal("data/mixed.cfg.bin", context.VirtualPath);
+            Assert.Equal(
+                new byte[] { 0x11, 0xaa, 0xbb, 0x14 },
+                await ReadAllAsync(context.Vfs, "code.bin"));
+            Assert.Equal(
+                new byte[] { 0x81, 0x82, 0x83, 0x84 },
+                await File.ReadAllBytesAsync(fallbackPath));
+            Assert.Equal(archive, await File.ReadAllBytesAsync(archivePath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestRealCfgTargetUsesProfileCodeFallbackForIpsOverlay()
+    {
+        var directory = Directory.CreateTempSubdirectory("arcprobe-lint-cfg-code-fallback-");
+        var targetPath = Path.Combine(directory.FullName, "mixed.cfg.bin");
+        var fallbackPath = Path.Combine(directory.FullName, "profile-code.bin");
+        try
+        {
+            var targetBytes = CreateRealCfg();
+            var fallbackBytes = new byte[] { 0x01, 0x02, 0x03, 0x04 };
+            await File.WriteAllBytesAsync(targetPath, targetBytes);
+            await File.WriteAllBytesAsync(fallbackPath, fallbackBytes);
+            var workspace = UseCaseTestData.CreateWorkspace(
+                modCodeIpsPath: "synthetic/profile-code.ips",
+                vanillaCodeBinPath: fallbackPath);
+            var patchBytes = new SyntheticIpsBuilder()
+                .AddReplacement(1, [0xaa, 0xbb])
+                .Build();
+            var inspector = new RecordingInspector([]);
+            string? requestedIpsPath = null;
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()],
+                (path, _) =>
+                {
+                    requestedIpsPath = path;
+                    return Task.FromResult(patchBytes);
+                });
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    targetPath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Equal("synthetic/profile-code.ips", requestedIpsPath);
+            Assert.Empty(result.Diagnostics);
+            var context = Assert.Single(inspector.Contexts);
+            Assert.Equal("mixed.cfg.bin", context.VirtualPath);
+            Assert.Equal(
+                new byte[] { 0x01, 0xaa, 0xbb, 0x04 },
+                await ReadAllAsync(context.Vfs, "code.bin"));
+            Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath));
+            Assert.Equal(fallbackBytes, await File.ReadAllBytesAsync(fallbackPath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestRealCfgTargetMapsInvalidProfileCodeIpsToExistingDiagnostic()
+    {
+        var directory = Directory.CreateTempSubdirectory("arcprobe-lint-cfg-invalid-ips-");
+        var targetPath = Path.Combine(directory.FullName, "mixed.cfg.bin");
+        var fallbackPath = Path.Combine(directory.FullName, "profile-code.bin");
+        try
+        {
+            var targetBytes = CreateRealCfg();
+            var fallbackBytes = new byte[] { 0x01, 0x02, 0x03, 0x04 };
+            await File.WriteAllBytesAsync(targetPath, targetBytes);
+            await File.WriteAllBytesAsync(fallbackPath, fallbackBytes);
+            var workspace = UseCaseTestData.CreateWorkspace(
+                modCodeIpsPath: "synthetic/profile-code.ips",
+                vanillaCodeBinPath: fallbackPath);
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()],
+                (_, _) => Task.FromResult("not-ips"u8.ToArray()));
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    targetPath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("FAILED", result.Status);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal("L5-IPS-001", diagnostic.Code);
+            Assert.Empty(inspector.Contexts);
+            Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath));
+            Assert.Equal(fallbackBytes, await File.ReadAllBytesAsync(fallbackPath));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestRealCfgTargetFailsClosedWhenProfileCodeFallbackIsMissing()
+    {
+        var directory = Directory.CreateTempSubdirectory("arcprobe-lint-cfg-missing-code-");
+        var targetPath = Path.Combine(directory.FullName, "mixed.cfg.bin");
+        var fallbackPath = Path.Combine(directory.FullName, "missing-code.bin");
+        try
+        {
+            var targetBytes = CreateRealCfg();
+            await File.WriteAllBytesAsync(targetPath, targetBytes);
+            var workspace = UseCaseTestData.CreateWorkspace(
+                modCodeIpsPath: "synthetic/profile-code.ips",
+                vanillaCodeBinPath: fallbackPath);
             var inspector = new RecordingInspector([]);
             var ipsReadCount = 0;
             var useCase = new LintWorkspaceUseCase(
                 new FixtureWorkspaceLoader(workspace),
-                [inspector],
+                [inspector, new CfgBinInspector()],
                 (_, _) =>
                 {
                     ipsReadCount++;
@@ -471,23 +623,22 @@ public sealed class LintWorkspaceUseCaseTests
             var result = await useCase.ExecuteAsync(
                 new LintWorkspaceRequest(
                     "synthetic.profile.json",
-                    archivePath,
+                    targetPath,
                     Scope: LintWorkspaceRequest.AllScope),
                 new FixtureVfs(),
                 CancellationToken.None);
 
-            Assert.Equal("PASS", result.Status);
-            Assert.Equal(0, ipsReadCount);
-            Assert.Equal(
-                ["code.bin", "ui/pack.pck"],
-                inspector.Contexts.Select(context => context.VirtualPath));
+            Assert.Equal("FAILED", result.Status);
             var diagnostic = Assert.Single(result.Diagnostics);
-            Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
-            Assert.Equal("ui/layout.xa", diagnostic.Location);
+            Assert.Equal("L5-ENV-001", diagnostic.Code);
+            Assert.Equal(0, ipsReadCount);
+            Assert.Empty(inspector.Contexts);
+            Assert.False(File.Exists(fallbackPath));
+            Assert.Equal(targetBytes, await File.ReadAllBytesAsync(targetPath));
         }
         finally
         {
-            File.Delete(archivePath);
+            directory.Delete(recursive: true);
         }
     }
 
