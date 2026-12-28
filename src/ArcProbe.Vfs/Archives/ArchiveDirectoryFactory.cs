@@ -256,9 +256,53 @@ public static class ArchiveDirectoryFactory
             return;
         }
 
+        var memberBytes = await ReadMemberBytesAsync(reader, member, cancellationToken)
+            .ConfigureAwait(false);
+        var cfgEvidence = Level5CfgLayoutEvidence.Inspect(memberBytes);
+        if (cfgEvidence == Level5CfgLayoutEvidenceKind.Complete)
+        {
+            return;
+        }
+
+        if (cfgEvidence == Level5CfgLayoutEvidenceKind.Incomplete &&
+            member.VirtualPath.EndsWith(".cfg.bin", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArchiveFormatException(
+                "Level-5 CfgBin member",
+                $"member[{member.RowIndex}]@row+0x{member.RowOffset:X}/payload+0x{member.PayloadOffset:X}/cfg-layout",
+                $"Member row {member.RowIndex} at table byte offset 0x{member.RowOffset:X} has real CFG header evidence but incomplete section or footer bounds.");
+        }
+
         await reader.DecodeLevel5MemberAsync(
             member.VirtualPath,
             MaximumDecodedMemberBytes,
             cancellationToken).ConfigureAwait(false);
+    }
+
+    private static async Task<byte[]> ReadMemberBytesAsync(
+        XpckVfsReader reader,
+        XpckMemberVerification member,
+        CancellationToken cancellationToken)
+    {
+        var bytes = new byte[checked((int)member.Length)];
+        await using var stream = await reader.OpenReadAsync(member.VirtualPath, cancellationToken)
+            .ConfigureAwait(false);
+        var bytesRead = 0;
+        while (bytesRead < bytes.Length)
+        {
+            var read = await stream.ReadAsync(bytes.AsMemory(bytesRead), cancellationToken)
+                .ConfigureAwait(false);
+            if (read == 0)
+            {
+                throw new ArchiveFormatException(
+                    "XPCK Level-5 archive member",
+                    $"member[{member.RowIndex}]@row+0x{member.RowOffset:X}/payload+0x{member.PayloadOffset:X}/read",
+                    $"The bounded member ended after {bytesRead} of {bytes.Length} bytes.");
+            }
+
+            bytesRead = checked(bytesRead + read);
+        }
+
+        return bytes;
     }
 }

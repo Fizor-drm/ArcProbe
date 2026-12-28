@@ -431,7 +431,7 @@ public sealed class LintWorkspaceUseCaseTests
         var xpck = new Level5XpckArchiveBuilder()
             .AddFile("embedded/raw.bin", [0x11])
             .AddFile(
-                "embedded/compressed.bin",
+                "embedded/compressed.cfg.bin",
                 Level5ArchiveFixtureBuilder.CreateLz10([0x10, 0x20, 0x30]))
             .Build();
         var xfsp = new Level5XpckArchiveBuilder(isXfsp: true)
@@ -480,6 +480,106 @@ public sealed class LintWorkspaceUseCaseTests
                     Assert.Contains("IMGC", diagnostic.Actual, StringComparison.Ordinal);
                 });
             Assert.Equal(archive, await File.ReadAllBytesAsync(archivePath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("embedded/data.cfg.bin")]
+    [InlineData("embedded/opaque.bin")]
+    public async Task ExecuteRequestAllScopeAcceptsValidCfgMemberWithCompressionLikeHeader(
+        string memberName)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var cfg = CreateMisleadingRealCfg();
+        Assert.Equal(43u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(0, 4)));
+        Assert.Equal(0x3a0u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(4, 4)));
+        Assert.Equal(7u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(8, 4)));
+        Assert.Equal(1u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(12, 4)));
+        Assert.Equal(3u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(0, 4)) & 0x7u);
+        var container = new Level5XpckArchiveBuilder()
+            .AddFile(memberName, cfg)
+            .Build();
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets/ui", "layout.xa", container)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-cfg-like-compression-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Empty(inspector.Contexts);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+            Assert.Equal("assets/ui/layout.xa", diagnostic.Location);
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("footer")]
+    [InlineData("string-bounds")]
+    [InlineData("checksum-bounds")]
+    [InlineData("entry-bounds")]
+    [InlineData("alignment")]
+    public async Task ExecuteRequestAllScopeRejectsMalformedCfgMemberWithCompressionLikeHeader(
+        string corruption)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var cfg = CorruptMisleadingRealCfg(CreateMisleadingRealCfg(), corruption);
+        Assert.Equal(3u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(0, 4)) & 0x7u);
+        var container = new Level5XpckArchiveBuilder()
+            .AddFile("embedded/data.cfg.bin", cfg)
+            .Build();
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets/ui", "layout.xa", container)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-malformed-cfg-like-compression-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("FAILED", result.Status);
+            Assert.Empty(inspector.Contexts);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(ArchiveFormatException.DiagnosticCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
         }
         finally
         {
@@ -1003,7 +1103,7 @@ public sealed class LintWorkspaceUseCaseTests
             case "decode":
                 return new Level5XpckArchiveBuilder()
                     .AddFile(
-                        "embedded/broken.bin",
+                        "embedded/broken.cfg.bin",
                         Level5ArchiveFixtureBuilder.CreateStream(1, 4, [0x80, 0x00]))
                     .Build();
             case "non-container":
@@ -1018,6 +1118,58 @@ public sealed class LintWorkspaceUseCaseTests
         return new Level5XpckArchiveBuilder()
             .AddFile("embedded/raw.bin", [0x01])
             .Build();
+    }
+
+    private static byte[] CreateMisleadingRealCfg()
+    {
+        var builder = new Level5CfgBinBuilder();
+        var stringOffset = builder.AddString("value0");
+        for (var index = 0; index < 43; index++)
+        {
+            var values = index < 13
+                ? new[]
+                {
+                    SyntheticLevel5CfgValue.String(stringOffset),
+                    SyntheticLevel5CfgValue.Integer(0),
+                    SyntheticLevel5CfgValue.Integer(0),
+                    SyntheticLevel5CfgValue.Integer(0),
+                }
+                : new[]
+                {
+                    SyntheticLevel5CfgValue.String(stringOffset),
+                    SyntheticLevel5CfgValue.Integer(0),
+                    SyntheticLevel5CfgValue.Integer(0),
+                };
+            builder.AddEntry($"entry-{index:D2}", values);
+        }
+
+        return builder.Build();
+    }
+
+    private static byte[] CorruptMisleadingRealCfg(byte[] cfg, string corruption)
+    {
+        switch (corruption)
+        {
+            case "footer":
+                cfg[^16] ^= 0xff;
+                return cfg;
+            case "string-bounds":
+                BinaryPrimitives.WriteUInt32LittleEndian(cfg.AsSpan(8, 4), uint.MaxValue);
+                return cfg;
+            case "checksum-bounds":
+                var checksumOffset = checked((int)((BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(4, 4)) +
+                    BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(8, 4)) + 15) & ~15u));
+                BinaryPrimitives.WriteUInt32LittleEndian(cfg.AsSpan(checksumOffset, 4), uint.MaxValue);
+                return cfg;
+            case "entry-bounds":
+                cfg[16 + 4] = byte.MaxValue;
+                return cfg;
+            case "alignment":
+                BinaryPrimitives.WriteUInt32LittleEndian(cfg.AsSpan(4, 4), 0x3a4u);
+                return cfg;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(corruption));
+        }
     }
 
     private static async Task<byte[]> ReadAllAsync(IReadOnlyVfs vfs, string virtualPath)
