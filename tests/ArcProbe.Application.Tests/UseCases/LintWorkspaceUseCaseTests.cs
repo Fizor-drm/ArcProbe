@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using ArcProbe.Adapters.Gdb;
 using ArcProbe.Application.UseCases;
 using ArcProbe.Application.Workspace;
@@ -213,7 +214,7 @@ public sealed class LintWorkspaceUseCaseTests
             var inspector = new RecordingInspector([]);
             var useCase = new LintWorkspaceUseCase(
                 new FixtureWorkspaceLoader(workspace),
-                [inspector, new CfgBinInspector()]);
+                [inspector]);
 
             var result = await useCase.ExecuteAsync(
                 new LintWorkspaceRequest(
@@ -426,6 +427,116 @@ public sealed class LintWorkspaceUseCaseTests
                 Assert.Equal(targetVirtualPath, diagnostic.Location);
                 Assert.Contains(expectedCodec!, diagnostic.Actual, StringComparison.Ordinal);
             }
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestAllScopeValidatesRealAssetContainersBeforeInformationalSkips()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var xpck = new Level5XpckArchiveBuilder()
+            .AddFile("embedded/raw.bin", [0x11])
+            .AddFile(
+                "embedded/compressed.bin",
+                Level5ArchiveFixtureBuilder.CreateLz10([0x10, 0x20, 0x30]))
+            .Build();
+        var xfsp = new Level5XpckArchiveBuilder(isXfsp: true)
+            .AddFile("sky/one.xk", [0x01])
+            .AddFile("sky/two.xk", [0x02])
+            .Build();
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets/ui", "layout.xa", xpck)
+            .AddFile("assets/ui", "texture.xi", xfsp)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-validated-containers-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Empty(inspector.Contexts);
+            Assert.Collection(
+                result.Diagnostics,
+                diagnostic =>
+                {
+                    Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+                    Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                    Assert.Equal("assets/ui/layout.xa", diagnostic.Location);
+                    Assert.Contains("ANMC", diagnostic.Actual, StringComparison.Ordinal);
+                },
+                diagnostic =>
+                {
+                    Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+                    Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                    Assert.Equal("assets/ui/texture.xi", diagnostic.Location);
+                    Assert.Contains("IMGC", diagnostic.Actual, StringComparison.Ordinal);
+                });
+            Assert.Equal(archive, await File.ReadAllBytesAsync(archivePath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("header", "layout.xa")]
+    [InlineData("name-table", "texture.xi")]
+    [InlineData("bounds", "layout.xa")]
+    [InlineData("decode", "texture.xi")]
+    public async Task ExecuteRequestAllScopeFailsClosedForInvalidRealAssetContainers(
+        string corruption,
+        string fileName)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var container = CreateCorruptXpckContainer(corruption);
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets/ui", fileName, container)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-invalid-container-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("FAILED", result.Status);
+            Assert.Empty(inspector.Contexts);
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(ArchiveFormatException.DiagnosticCode, diagnostic.Code);
+            Assert.Equal(DiagnosticSeverity.Error, diagnostic.Severity);
+            Assert.NotEqual(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+            Assert.Equal(archive, await File.ReadAllBytesAsync(archivePath));
         }
         finally
         {
@@ -873,6 +984,38 @@ public sealed class LintWorkspaceUseCaseTests
             .AddFile("ui/layout.xa", [0x01])
             .AddFile("ui/texture.xi", [0x02])
             .Build();
+    }
+
+    private static byte[] CreateCorruptXpckContainer(string corruption)
+    {
+        switch (corruption)
+        {
+            case "header":
+                var header = new Level5XpckArchiveBuilder()
+                    .AddFile("embedded/raw.bin", [0x01])
+                    .Build();
+                BinaryPrimitives.WriteUInt16LittleEndian(header.AsSpan(6, 2), 0);
+                return header;
+            case "name-table":
+                return new Level5XpckArchiveBuilder()
+                    .AddFile("embedded/raw.bin", [0x01])
+                    .WithNameTableMethod(5)
+                    .Build();
+            case "bounds":
+                return new Level5XpckArchiveBuilder()
+                    .AddFile("embedded/one.bin", [0x01, 0x02])
+                    .AddFile("embedded/two.bin", [0x03, 0x04, 0x05])
+                    .WithOverlappingPayloads()
+                    .Build();
+            case "decode":
+                return new Level5XpckArchiveBuilder()
+                    .AddFile(
+                        "embedded/broken.bin",
+                        Level5ArchiveFixtureBuilder.CreateStream(1, 4, [0x80, 0x00]))
+                    .Build();
+            default:
+                throw new ArgumentOutOfRangeException(nameof(corruption));
+        }
     }
 
     private static async Task<byte[]> ReadAllAsync(IReadOnlyVfs vfs, string virtualPath)
