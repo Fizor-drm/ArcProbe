@@ -8,14 +8,15 @@ internal static class UseCaseTestData
         int timeoutSeconds = 30,
         string? modCodeIpsPath = "synthetic/code.ips",
         string? armGdbExe = "synthetic-gdb.exe",
-        string? rizinExe = "synthetic-rizin.exe")
+        string? rizinExe = "synthetic-rizin.exe",
+        string vanillaCodeBinPath = "synthetic/code.bin")
     {
         var profile = new WorkspaceProfile(
             "synthetic",
             ["0004000000000000"],
             new WorkspacePaths(
                 "synthetic/vanilla.fa",
-                "synthetic/code.bin",
+                vanillaCodeBinPath,
                 "synthetic/code.exheader",
                 null,
                 modCodeIpsPath,
