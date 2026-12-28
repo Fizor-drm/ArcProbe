@@ -10,6 +10,16 @@ public sealed class ArchiveVfsReaderTests
     [Theory]
     [InlineData("ARC0")]
     [InlineData("XPCK")]
+    [InlineData("XFSP")]
+    public void FactoryClassifiesSupportedPathBasedArchiveHeaderMagic(string magic)
+    {
+        Assert.True(ArchiveDirectoryFactory.IsArchiveHeader(Encoding.ASCII.GetBytes(magic)));
+        Assert.False(ArchiveDirectoryFactory.IsArchiveHeader(Encoding.ASCII.GetBytes("XPC")));
+    }
+
+    [Theory]
+    [InlineData("ARC0")]
+    [InlineData("XPCK")]
     public async Task ReaderStreamsNestedPathWithoutExtractingFiles(string magic)
     {
         var archive = new SyntheticArc0Builder(magic)

@@ -289,6 +289,91 @@ public sealed class LintWorkspaceUseCaseTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExecuteRequestAllScopeSkipsSyntheticCodecsInRealXpckAndXfsp(bool isXfsp)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = CreateRealXpckArchive(isXfsp);
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-real-xpck-{Guid.NewGuid():N}{(isXfsp ? ".xk" : ".xpck")}");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Empty(inspector.Contexts);
+            Assert.Collection(
+                result.Diagnostics,
+                diagnostic =>
+                {
+                    Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+                    Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                    Assert.Equal("ui/layout.xa", diagnostic.Location);
+                    Assert.Contains("ANMC", diagnostic.Actual, StringComparison.Ordinal);
+                },
+                diagnostic =>
+                {
+                    Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+                    Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                    Assert.Equal("ui/texture.xi", diagnostic.Location);
+                    Assert.Contains("IMGC", diagnostic.Actual, StringComparison.Ordinal);
+                });
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestAutoScopeRecognizesStandaloneXfspWithoutInspectingSyntheticAssets()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = CreateRealXpckArchive(isXfsp: true);
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-standalone-xfsp-{Guid.NewGuid():N}.xk");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AutoScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Empty(result.Diagnostics);
+            Assert.Empty(inspector.Contexts);
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
     [InlineData("cfg")]
     [InlineData("auto")]
     public async Task ExecuteRequestScopeRequiresDotCfgBinSuffixForRealArchives(string scope)
@@ -364,6 +449,45 @@ public sealed class LintWorkspaceUseCaseTests
         }
     }
 
+    [Fact]
+    public async Task ExecuteRequestAllScopePreservesSyntheticXpckAssetInspection()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new SyntheticArc0Builder("XPCK")
+            .AddFile("ui/layout.xa", [0x01])
+            .AddFile("ui/texture.xi", [0x02])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-synthetic-xpck-{Guid.NewGuid():N}.xpck");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Empty(result.Diagnostics);
+            Assert.Equal(
+                ["ui/layout.xa", "ui/texture.xi"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
     [Theory]
     [InlineData("cfg", false)]
     [InlineData("all", true)]
@@ -425,6 +549,14 @@ public sealed class LintWorkspaceUseCaseTests
             .AddFile("assets", "mixed.cfg.bin", CreateRealCfg())
             .AddFile("assets/ui", "layout.xa", [0x01])
             .AddFile("assets/ui", "texture.xi", [0x02])
+            .Build();
+    }
+
+    private static byte[] CreateRealXpckArchive(bool isXfsp)
+    {
+        return new Level5XpckArchiveBuilder(isXfsp)
+            .AddFile("ui/layout.xa", [0x01])
+            .AddFile("ui/texture.xi", [0x02])
             .Build();
     }
 

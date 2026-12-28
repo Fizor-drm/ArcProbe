@@ -241,12 +241,14 @@ public sealed class LintWorkspaceUseCase
         }
 
         var magic = await ReadMagicAsync(targetPath, cancellationToken);
-        if (IsArchive(magic))
+        if (ArchiveDirectoryFactory.IsArchiveHeader(magic))
         {
             IArchiveDirectory archive = await ArchiveDirectoryFactory.OpenAsync(
                 targetPath,
                 cancellationToken);
-            var isRealArchive = archive is Arc0VfsReader { IsRealFormat: true };
+            var isRealArchive = archive is
+                Arc0VfsReader { IsRealFormat: true } or
+                XpckVfsReader { IsRealFormat: true };
             return new ResolvedLintTarget(
                 archive,
                 SelectArchivePaths(archive.VirtualPaths, scope, isRealArchive),
@@ -374,10 +376,6 @@ public sealed class LintWorkspaceUseCase
 
         return length == magic.Length ? magic : magic[..length];
     }
-
-    private static bool IsArchive(ReadOnlySpan<byte> bytes) =>
-        bytes.Length >= 4 &&
-        (bytes[..4].SequenceEqual("ARC0"u8) || bytes[..4].SequenceEqual("XPCK"u8));
 
     private sealed record ResolvedLintTarget(
         IReadOnlyVfs Vfs,

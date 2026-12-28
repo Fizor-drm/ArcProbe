@@ -2,6 +2,14 @@ namespace ArcProbe.Vfs.Archives;
 
 public static class ArchiveDirectoryFactory
 {
+    public static bool IsArchiveHeader(ReadOnlySpan<byte> header)
+    {
+        return header.Length >= 4 &&
+            (header[..4].SequenceEqual("ARC0"u8) ||
+             header[..4].SequenceEqual("XPCK"u8) ||
+             header[..4].SequenceEqual("XFSP"u8));
+    }
+
     public static async Task<IArchiveDirectory> OpenAsync(
         string archivePath,
         CancellationToken cancellationToken)
