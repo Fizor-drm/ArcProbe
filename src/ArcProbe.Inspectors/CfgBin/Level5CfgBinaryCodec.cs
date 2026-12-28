@@ -142,6 +142,257 @@ public sealed class Level5CfgBinaryCodec
         document.ParseStatus.EntriesParsed &&
         document.StructuralIssues.All(issue => issue.Code == IssuePrefix + "-CHECKSUM-001");
 
+    public static bool IsCompleteRealLayoutEvidence(ReadOnlyMemory<byte> bytes)
+    {
+        var document = new Level5CfgBinaryCodec().Parse(bytes);
+        return HasCompleteRealLayoutEvidence(document) &&
+            document.StructuralIssues.Count == 0 &&
+            HasCompleteEntryEvidence(document) &&
+            HasCompleteChecksumEvidence(document);
+    }
+
+    private static bool HasCompleteEntryEvidence(CfgBinDocument document)
+    {
+        var bytes = document.OriginalBytes.Span;
+        if (document.StringTableOffset % Alignment != 0 ||
+            document.StringTableOffset < EntryHeaderLength)
+        {
+            return false;
+        }
+
+        var cursor = EntryHeaderLength;
+        var valueWidth = 0;
+        var referencedStrings = new HashSet<int>();
+        foreach (var entry in document.Entries)
+        {
+            if (entry.RecordOffset != cursor ||
+                entry.DescriptorOffset != entry.RecordOffset + 5 ||
+                entry.DescriptorBytes.Length != (entry.ParameterCount + 3) / 4)
+            {
+                return false;
+            }
+
+            var descriptor = entry.DescriptorBytes.Span;
+            var stringReferenceCount = 0;
+            for (var parameter = 0; parameter < entry.ParameterCount; parameter++)
+            {
+                var type = (descriptor[parameter / 4] >> ((parameter % 4) * 2)) & 0b11;
+                if (type == 3)
+                {
+                    return false;
+                }
+
+                if (type == 0)
+                {
+                    stringReferenceCount++;
+                }
+            }
+
+            for (var parameter = entry.ParameterCount; parameter < descriptor.Length * 4; parameter++)
+            {
+                if (((descriptor[parameter / 4] >> ((parameter % 4) * 2)) & 0b11) != 0)
+                {
+                    return false;
+                }
+            }
+
+            if (entry.StringReferences.Count != stringReferenceCount)
+            {
+                return false;
+            }
+
+            var descriptorEnd = checked(entry.DescriptorOffset + descriptor.Length);
+            var valuesStart = checked((descriptorEnd + 3) & ~3);
+            var valuesLength = entry.RecordLength - (valuesStart - entry.RecordOffset);
+            var entryValueWidth = 0;
+            if (entry.ParameterCount == 0)
+            {
+                if (valuesLength != 0)
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                if (valuesLength <= 0 || valuesLength % entry.ParameterCount != 0)
+                {
+                    return false;
+                }
+
+                entryValueWidth = valuesLength / entry.ParameterCount;
+                if (entryValueWidth is not (sizeof(int) or sizeof(long)) ||
+                    (valueWidth != 0 && valueWidth != entryValueWidth))
+                {
+                    return false;
+                }
+
+                valueWidth = entryValueWidth;
+            }
+
+            var recordEnd = checked(entry.RecordOffset + entry.RecordLength);
+            if (recordEnd > document.StringTableOffset)
+            {
+                return false;
+            }
+
+            foreach (var reference in entry.StringReferences)
+            {
+                if (reference.Offset < valuesStart ||
+                    reference.Offset > recordEnd - entryValueWidth ||
+                    !IsValidStringReference(
+                        bytes,
+                        document,
+                        reference.Value,
+                        referencedStrings))
+                {
+                    return false;
+                }
+            }
+
+            cursor = recordEnd;
+        }
+
+        if (document.StringTableOffset - cursor is < 0 or >= Alignment)
+        {
+            return false;
+        }
+
+        return AreAllStringSegmentsReferenced(
+            bytes,
+            document.StringTableOffset,
+            document.StringTableLength,
+            referencedStrings);
+    }
+
+    private static bool IsValidStringReference(
+        ReadOnlySpan<byte> bytes,
+        CfgBinDocument document,
+        long value,
+        HashSet<int> referencedStrings)
+    {
+        if (value == -1)
+        {
+            return true;
+        }
+
+        if (value < 0 || value >= document.StringTableLength)
+        {
+            return false;
+        }
+
+        var stringOffset = document.StringTableOffset + checked((int)value);
+        var remaining = bytes[stringOffset..(document.StringTableOffset + document.StringTableLength)];
+        if (remaining.IndexOf((byte)0) < 0)
+        {
+            return false;
+        }
+
+        if (value > 0 &&
+            bytes[stringOffset - 1] != 0 &&
+            !IsCharacterBoundary(
+                bytes,
+                document.StringTableOffset,
+                stringOffset,
+                document.TextEncoding))
+        {
+            return false;
+        }
+
+        referencedStrings.Add(checked((int)value));
+        return true;
+    }
+
+    private static bool AreAllStringSegmentsReferenced(
+        ReadOnlySpan<byte> bytes,
+        int tableOffset,
+        int tableLength,
+        HashSet<int> references)
+    {
+        if (tableLength == 0)
+        {
+            return references.Count == 0;
+        }
+
+        var segmentStart = 0;
+        for (var position = 0; position < tableLength; position++)
+        {
+            if (bytes[tableOffset + position] != 0)
+            {
+                continue;
+            }
+
+            var segmentEnd = position;
+            if (!references.Any(reference =>
+                    reference >= segmentStart && reference < segmentEnd))
+            {
+                return false;
+            }
+
+            segmentStart = position + 1;
+        }
+
+        return segmentStart == tableLength;
+    }
+
+    private static bool HasCompleteChecksumEvidence(CfgBinDocument document)
+    {
+        var bytes = document.OriginalBytes.ToArray();
+        if (document.Checksum is not { } checksum ||
+            !TryParseChecksumLayout(
+                bytes,
+                checksum.SectionOffset,
+                document.FooterOffset,
+                out var layout))
+        {
+            return false;
+        }
+
+        var standardMatches = true;
+        var jamMatches = true;
+        var hashes = new HashSet<uint>();
+        for (var index = 0; index < layout.RecordCount; index++)
+        {
+            var recordOffset = checked(layout.Offset + ChecksumHeaderLength + (index * 8));
+            var storedHash = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(recordOffset, 4));
+            var nameOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(recordOffset + 4, 4));
+            if (nameOffset >= layout.NameLength)
+            {
+                return false;
+            }
+
+            var nameStart = checked(layout.NameStart + (int)nameOffset);
+            var nameEnd = bytes.AsSpan(nameStart, layout.NameEnd - nameStart).IndexOf((byte)0);
+            if (nameEnd < 0 ||
+                (nameOffset > 0 &&
+                 bytes[nameStart - 1] != 0 &&
+                 !IsCharacterBoundary(bytes, layout.NameStart, nameStart, document.TextEncoding)))
+            {
+                return false;
+            }
+
+            standardMatches &= ComputeCrc32(bytes, nameStart, nameEnd, uint.MaxValue) == storedHash;
+            jamMatches &= ComputeCrc32(bytes, nameStart, nameEnd, 0) == storedHash;
+            hashes.Add(storedHash);
+        }
+
+        if (!standardMatches && !jamMatches)
+        {
+            return false;
+        }
+
+        foreach (var entry in document.Entries)
+        {
+            var entryHash = BinaryPrimitives.ReadUInt32LittleEndian(
+                bytes.AsSpan(entry.RecordOffset, 4));
+            if (!hashes.Contains(entryHash))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
     private static CfgBinDocument Parse(byte[] originalBytes)
     {
         var issues = new List<CfgBinStructuralIssue>();
@@ -1160,14 +1411,14 @@ public sealed class Level5CfgBinaryCodec
 
     private static bool IsValidEncoding(
         CfgBinTextEncoding encoding,
-        byte[] bytes,
+        ReadOnlySpan<byte> bytes,
         int offset,
         int length)
     {
         try
         {
             var selected = encoding == CfgBinTextEncoding.Utf8 ? StrictUtf8 : StrictShiftJis;
-            _ = selected.GetCharCount(bytes, offset, length);
+            _ = selected.GetCharCount(bytes.Slice(offset, length));
             return true;
         }
         catch (DecoderFallbackException)
@@ -1177,7 +1428,7 @@ public sealed class Level5CfgBinaryCodec
     }
 
     private static bool IsCharacterBoundary(
-        byte[] bytes,
+        ReadOnlySpan<byte> bytes,
         int tableStart,
         int offset,
         CfgBinTextEncoding encoding)

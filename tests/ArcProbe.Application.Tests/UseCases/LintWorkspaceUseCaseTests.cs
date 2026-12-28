@@ -542,13 +542,20 @@ public sealed class LintWorkspaceUseCaseTests
     [InlineData("footer")]
     [InlineData("string-bounds")]
     [InlineData("checksum-bounds")]
+    [InlineData("checksum-record-crc")]
+    [InlineData("checksum-record-offset")]
     [InlineData("entry-bounds")]
+    [InlineData("entry-descriptor")]
+    [InlineData("entry-value")]
+    [InlineData("unreferenced-string")]
     [InlineData("alignment")]
     public async Task ExecuteRequestAllScopeRejectsMalformedCfgMemberWithCompressionLikeHeader(
         string corruption)
     {
         var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
-        var cfg = CorruptMisleadingRealCfg(CreateMisleadingRealCfg(), corruption);
+        var cfg = CorruptMisleadingRealCfg(
+            CreateMisleadingRealCfg(includeUnreferencedString: corruption == "unreferenced-string"),
+            corruption);
         Assert.Equal(3u, BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(0, 4)) & 0x7u);
         var container = new Level5XpckArchiveBuilder()
             .AddFile("embedded/data.cfg.bin", cfg)
@@ -1120,10 +1127,15 @@ public sealed class LintWorkspaceUseCaseTests
             .Build();
     }
 
-    private static byte[] CreateMisleadingRealCfg()
+    private static byte[] CreateMisleadingRealCfg(bool includeUnreferencedString = false)
     {
         var builder = new Level5CfgBinBuilder();
         var stringOffset = builder.AddString("value0");
+        if (includeUnreferencedString)
+        {
+            builder.AddString("orphan");
+        }
+
         for (var index = 0; index < 43; index++)
         {
             var values = index < 13
@@ -1161,8 +1173,29 @@ public sealed class LintWorkspaceUseCaseTests
                     BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(8, 4)) + 15) & ~15u));
                 BinaryPrimitives.WriteUInt32LittleEndian(cfg.AsSpan(checksumOffset, 4), uint.MaxValue);
                 return cfg;
+            case "checksum-record-crc":
+                var crcChecksumOffset = GetMisleadingCfgChecksumOffset(cfg);
+                cfg[crcChecksumOffset + 16] ^= 0xff;
+                return cfg;
+            case "checksum-record-offset":
+                var offsetChecksumOffset = GetMisleadingCfgChecksumOffset(cfg);
+                BinaryPrimitives.WriteUInt32LittleEndian(
+                    cfg.AsSpan(offsetChecksumOffset + 20, 4),
+                    uint.MaxValue);
+                return cfg;
             case "entry-bounds":
                 cfg[16 + 4] = byte.MaxValue;
+                return cfg;
+            case "entry-descriptor":
+                cfg[16 + 5] = 0xfc;
+                return cfg;
+            case "entry-value":
+                BinaryPrimitives.WriteInt32LittleEndian(cfg.AsSpan(16 + 8, 4), 0x1000);
+                return cfg;
+            case "unreferenced-string":
+                var stringOffset = BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(4, 4));
+                var stringLength = BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(8, 4));
+                cfg[checked((int)(stringOffset + stringLength - 1))] = (byte)'x';
                 return cfg;
             case "alignment":
                 BinaryPrimitives.WriteUInt32LittleEndian(cfg.AsSpan(4, 4), 0x3a4u);
@@ -1170,6 +1203,12 @@ public sealed class LintWorkspaceUseCaseTests
             default:
                 throw new ArgumentOutOfRangeException(nameof(corruption));
         }
+    }
+
+    private static int GetMisleadingCfgChecksumOffset(byte[] cfg)
+    {
+        return checked((int)((BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(4, 4)) +
+            BinaryPrimitives.ReadUInt32LittleEndian(cfg.AsSpan(8, 4)) + 15) & ~15u));
     }
 
     private static async Task<byte[]> ReadAllAsync(IReadOnlyVfs vfs, string virtualPath)

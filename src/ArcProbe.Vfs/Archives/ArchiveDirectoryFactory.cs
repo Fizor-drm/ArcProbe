@@ -29,10 +29,12 @@ public static class ArchiveDirectoryFactory
     public static async Task<bool> VerifyXpckContainerIfPresentAsync(
         IReadOnlyVfs vfs,
         string virtualPath,
+        Func<ReadOnlyMemory<byte>, bool> isCompleteRealCfg,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(vfs);
         ArgumentException.ThrowIfNullOrWhiteSpace(virtualPath);
+        ArgumentNullException.ThrowIfNull(isCompleteRealCfg);
         cancellationToken.ThrowIfCancellationRequested();
         var prefix = new byte[4];
         await using (var source = await vfs.OpenReadAsync(virtualPath, cancellationToken)
@@ -72,7 +74,11 @@ public static class ArchiveDirectoryFactory
                 .ConfigureAwait(false);
             foreach (var verification in verifications)
             {
-                await VerifyLevel5CandidateAsync(reader, verification, cancellationToken)
+                await VerifyLevel5CandidateAsync(
+                    reader,
+                    verification,
+                    isCompleteRealCfg,
+                    cancellationToken)
                     .ConfigureAwait(false);
             }
 
@@ -220,6 +226,7 @@ public static class ArchiveDirectoryFactory
     private static async Task VerifyLevel5CandidateAsync(
         XpckVfsReader reader,
         XpckMemberVerification member,
+        Func<ReadOnlyMemory<byte>, bool> isCompleteRealCfg,
         CancellationToken cancellationToken)
     {
         if (member.Length < sizeof(uint))
@@ -259,12 +266,12 @@ public static class ArchiveDirectoryFactory
         var memberBytes = await ReadMemberBytesAsync(reader, member, cancellationToken)
             .ConfigureAwait(false);
         var cfgEvidence = Level5CfgLayoutEvidence.Inspect(memberBytes);
-        if (cfgEvidence == Level5CfgLayoutEvidenceKind.Complete)
+        if (isCompleteRealCfg(memberBytes))
         {
             return;
         }
 
-        if (cfgEvidence == Level5CfgLayoutEvidenceKind.Incomplete &&
+        if (cfgEvidence != Level5CfgLayoutEvidenceKind.None &&
             member.VirtualPath.EndsWith(".cfg.bin", StringComparison.OrdinalIgnoreCase))
         {
             throw new ArchiveFormatException(

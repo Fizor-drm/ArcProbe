@@ -2,6 +2,7 @@ using System.Diagnostics;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.Inspectors.CfgBin;
 using ArcProbe.Vfs.Archives;
 using ArcProbe.Vfs.ReadOnly;
 
@@ -156,6 +157,7 @@ public sealed class LintWorkspaceUseCase
                     var isContainer = await ArchiveDirectoryFactory.VerifyXpckContainerIfPresentAsync(
                         overlay.Vfs,
                         virtualPath,
+                        Level5CfgBinaryCodec.IsCompleteRealLayoutEvidence,
                         cancellationToken);
                     if (RequiresRealContainer(virtualPath) && !isContainer)
                     {
