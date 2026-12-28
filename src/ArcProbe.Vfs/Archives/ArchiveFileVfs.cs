@@ -35,10 +35,7 @@ public sealed class ArchiveFileVfs : IReadOnlyVfs
         {
             if (_archive is null)
             {
-                var bytes = await File.ReadAllBytesAsync(_archivePath, cancellationToken);
-                _archive = bytes.Length >= 4 && bytes.AsSpan(0, 4).SequenceEqual("XPCK"u8)
-                    ? new XpckVfsReader(bytes)
-                    : new Arc0VfsReader(bytes);
+                _archive = await ArchiveDirectoryFactory.OpenAsync(_archivePath, cancellationToken);
             }
 
             return _archive;

@@ -229,16 +229,18 @@ public sealed class LintWorkspaceUseCase
                 SelectExplicitTarget(targetPath, scope));
         }
 
-        var bytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
-        if (IsArchive(bytes))
+        var magic = await ReadMagicAsync(targetPath, cancellationToken);
+        if (IsArchive(magic))
         {
-            IArchiveDirectory archive = bytes.AsSpan(0, 4).SequenceEqual("XPCK"u8)
-                ? new XpckVfsReader(bytes)
-                : new Arc0VfsReader(bytes);
+            IArchiveDirectory archive = await ArchiveDirectoryFactory.OpenAsync(
+                targetPath,
+                cancellationToken);
             return new ResolvedLintTarget(
                 archive,
                 SelectArchivePaths(archive.VirtualPaths, scope));
         }
+
+        var bytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
 
         var virtualPath = Path.GetFileName(targetPath);
         if (string.IsNullOrWhiteSpace(virtualPath))
@@ -302,6 +304,33 @@ public sealed class LintWorkspaceUseCase
         }
 
         return scope ?? LintWorkspaceRequest.AutoScope;
+    }
+
+    private static async Task<byte[]> ReadMagicAsync(
+        string path,
+        CancellationToken cancellationToken)
+    {
+        var magic = new byte[4];
+        var length = 0;
+        await using var stream = new FileStream(
+            path,
+            FileMode.Open,
+            FileAccess.Read,
+            FileShare.ReadWrite,
+            bufferSize: 4096,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        while (length < magic.Length)
+        {
+            var read = await stream.ReadAsync(magic.AsMemory(length), cancellationToken);
+            if (read == 0)
+            {
+                break;
+            }
+
+            length = checked(length + read);
+        }
+
+        return length == magic.Length ? magic : magic[..length];
     }
 
     private static bool IsArchive(ReadOnlySpan<byte> bytes) =>

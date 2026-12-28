@@ -71,4 +71,32 @@ public sealed class ArchiveVfsReaderTests
 
         Assert.Equal("L5-ARCHIVE-001", exception.Code);
     }
+
+    [Theory]
+    [InlineData("ARC0", typeof(Arc0VfsReader))]
+    [InlineData("XPCK", typeof(XpckVfsReader))]
+    public async Task FactoryPreservesSyntheticPathBasedSelection(string magic, Type expectedType)
+    {
+        var archive = new SyntheticArc0Builder(magic)
+            .AddFile("data/example.bin", [0x44])
+            .Build();
+        var path = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-factory-{magic}-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(path, archive);
+        try
+        {
+            var directory = await ArchiveDirectoryFactory.OpenAsync(path, CancellationToken.None);
+
+            Assert.IsType(expectedType, directory);
+            await using var stream = await directory.OpenReadAsync("data/example.bin", CancellationToken.None);
+            using var copy = new MemoryStream();
+            await stream.CopyToAsync(copy);
+            Assert.Equal(new byte[] { 0x44 }, copy.ToArray());
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
 }

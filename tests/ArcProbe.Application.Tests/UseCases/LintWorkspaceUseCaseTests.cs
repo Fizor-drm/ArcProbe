@@ -155,6 +155,44 @@ public sealed class LintWorkspaceUseCaseTests
         }
     }
 
+    [Fact]
+    public async Task ExecuteRequestLoadsCompressedLevel5ArchiveThroughStreamingFactory()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("data", "a.cfg.bin", [0x01])
+            .AddFile("data", "b.bin", [0x02])
+            .WithMethods(3, 0, 2, 1)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-level5-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: "auto"),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal(
+                ["data/a.cfg.bin"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
     [Theory]
     [InlineData("cfg", false)]
     [InlineData("all", true)]
