@@ -77,7 +77,7 @@ Real title data is an opt-in local input and is never copied into the repository
 powershell -NoProfile -ExecutionPolicy Bypass -File build/verify-real-format.ps1 -ArchivePath '<absolute-path-to-yw2_a.fa>'
 ```
 
-The script checks that the input length, `LastWriteTimeUtc`, and SHA-256 remain unchanged. It creates a temporary verification harness under the system temporary directory, removes it when finished, and reports only counts, structural offsets, compression method codes, hashes, booleans, diagnostic codes, and the aggregate result. It never prints game strings, full virtual paths, payload bytes, or hexadecimal dumps.
+The archive path must be fully qualified: drive-relative forms such as `C:foo`, drive-rooted forms such as `/foo`, and incomplete UNC forms such as `\\foo` are rejected. The script checks that the input length, `LastWriteTimeUtc`, and SHA-256 remain unchanged. It creates a temporary verification harness and all MSBuild output and restore intermediates under the system temporary directory, removes them when finished, and does not modify repository `bin`, `obj`, or `TestResults` trees. It reports only counts, structural offsets, compression method codes, hashes, booleans, diagnostic codes, and the aggregate result. It never prints game strings, full virtual paths, payload bytes, or hexadecimal dumps.
 
 Real `.xi` (IMGC) and `.xa` (ANMC) assets remain informational skips because those codecs are still synthetic-only. Lint's `all` scope reports them with `L5-LINT-SKIP-001`; the `cfg` and `auto` scopes lint migrated real `.cfg.bin` assets without treating unmigrated `.xi` or `.xa` entries as format errors.
 

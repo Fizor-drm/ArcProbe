@@ -9,8 +9,6 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
-$archivePathIsAbsolute = -not [string]::IsNullOrWhiteSpace($ArchivePath) -and
-    [IO.Path]::IsPathRooted($ArchivePath)
 
 function Write-BooleanLine {
     param(
@@ -22,6 +20,67 @@ function Write-BooleanLine {
     )
 
     Write-Host ($Name + '=' + $Value.ToString().ToLowerInvariant())
+}
+
+function Test-FullyQualifiedArchivePath {
+    param(
+        [AllowEmptyString()]
+        [string] $Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $false
+    }
+
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        if (-not [IO.Path]::IsPathFullyQualified($Path)) {
+            return $false
+        }
+    }
+    elseif (-not (Test-FrameworkFullyQualifiedPath -Path $Path)) {
+        return $false
+    }
+
+    $root = [IO.Path]::GetPathRoot($Path)
+    if ([string]::IsNullOrEmpty($root)) {
+        return $false
+    }
+
+    # IsPathFullyQualified accepts a UNC server without a share (for example \\foo).
+    # A usable UNC root contains the separator between server and share.
+    if ($root.StartsWith('\\', [StringComparison]::Ordinal)) {
+        $separators = [char[]] @(
+            [IO.Path]::DirectorySeparatorChar,
+            [IO.Path]::AltDirectorySeparatorChar)
+        if ($root.IndexOfAny($separators, 2) -lt 0) {
+            return $false
+        }
+    }
+
+    return $true
+}
+
+function Test-FrameworkFullyQualifiedPath {
+    param(
+        [AllowEmptyString()]
+        [string] $Path
+    )
+
+    if ([string]::IsNullOrEmpty($Path)) {
+        return $false
+    }
+
+    $directorySeparator = [IO.Path]::DirectorySeparatorChar
+    $alternateSeparator = [IO.Path]::AltDirectorySeparatorChar
+    $driveQualified = $Path.Length -ge 3 -and
+        [char]::IsLetter($Path[0]) -and
+        $Path[1] -eq ':' -and
+        ($Path[2] -eq $directorySeparator -or $Path[2] -eq $alternateSeparator)
+    $uncQualified = $Path.Length -ge 2 -and
+        ($Path[0] -eq $directorySeparator -or $Path[0] -eq $alternateSeparator) -and
+        ($Path[1] -eq $directorySeparator -or $Path[1] -eq $alternateSeparator)
+
+    return $driveQualified -or $uncQualified
 }
 
 function Invoke-DotnetCaptured {
@@ -57,6 +116,29 @@ function Write-SanitizedHelperOutput {
     }
 }
 
+$pathClassifierRegressionPassed = $true
+$incompleteUncPath = [string]::Concat('\', '\', 'foo')
+foreach ($invalidPath in @('C:foo', '/foo', $incompleteUncPath)) {
+    if (Test-FullyQualifiedArchivePath -Path $invalidPath) {
+        $pathClassifierRegressionPassed = $false
+    }
+}
+
+$qualifiedUncPath = [string]::Concat('\', '\', 'server\share\yw2_a.fa')
+foreach ($validPath in @('C:\arcprobe\yw2_a.fa', $qualifiedUncPath)) {
+    if (-not (Test-FullyQualifiedArchivePath -Path $validPath)) {
+        $pathClassifierRegressionPassed = $false
+    }
+}
+
+Write-BooleanLine -Name 'input.path_classifier_regression' -Value $pathClassifierRegressionPassed
+if (-not $pathClassifierRegressionPassed) {
+    Write-Host 'verification.result=FAIL'
+    exit 1
+}
+
+$archivePathIsAbsolute = Test-FullyQualifiedArchivePath -Path $ArchivePath
+
 Write-BooleanLine -Name 'input.absolute_path' -Value $archivePathIsAbsolute
 if (-not $archivePathIsAbsolute) {
     Write-Host 'verification.result=FAIL'
@@ -91,9 +173,10 @@ catch {
 
 $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) (
     'arcprobe-real-format-' + [Guid]::NewGuid().ToString('N'))
+$temporaryArtifactsRoot = Join-Path $temporaryRoot 'artifacts'
 $helperProjectPath = Join-Path $temporaryRoot 'ArcProbeRealFormatVerifier.csproj'
 $helperSourcePath = Join-Path $temporaryRoot 'Program.cs'
-$helperDllPath = Join-Path $temporaryRoot 'bin\Release\net8.0\ArcProbeRealFormatVerifier.dll'
+$helperDllPath = $null
 $helperOutputPath = Join-Path $temporaryRoot 'helper.stdout.log'
 $helperErrorPath = Join-Path $temporaryRoot 'helper.stderr.log'
 $buildOutputPath = Join-Path $temporaryRoot 'build.stdout.log'
@@ -186,6 +269,13 @@ internal static class Program
             WriteCount(
                 "archive.xa_path_count",
                 virtualPaths.Count(path => path.EndsWith(".xa", StringComparison.OrdinalIgnoreCase)));
+
+            var pathAssertionRegressionPassed = VirtualPathAssertionRegressionPassed();
+            WriteBoolean("archive.virtual_path_assertion_regression", pathAssertionRegressionPassed);
+            if (!pathAssertionRegressionPassed)
+            {
+                return Fail("VIRTUAL_PATH_ASSERTION_REGRESSION");
+            }
 
             var allPathsAreNormalizedRelative = virtualPaths.All(IsNormalizedRelativePath);
             WriteBoolean("archive.virtual_paths_are_normalized_relative", allPathsAreNormalizedRelative);
@@ -418,7 +508,11 @@ internal static class Program
 
     private static bool IsNormalizedRelativePath(string path)
     {
-        if (string.IsNullOrEmpty(path) || path[0] == '/' || path.Contains('\\'))
+        if (path.Length == 0 ||
+            path[0] == '/' ||
+            path[^1] == '/' ||
+            path.Contains(':') ||
+            path.Contains('\\'))
         {
             return false;
         }
@@ -426,6 +520,32 @@ internal static class Program
         return path
             .Split('/')
             .All(segment => segment.Length > 0 && segment is not "." and not "..");
+    }
+
+    private static bool VirtualPathAssertionRegressionPassed()
+    {
+        var invalidPaths = new[]
+        {
+            string.Empty,
+            "/rooted/file.bin",
+            "trailing/",
+            "../file.bin",
+            "folder/../file.bin",
+            "folder/./file.bin",
+            "folder//file.bin",
+            "folder\\file.bin",
+            "C:foo",
+            "folder/name:stream",
+        };
+        var validPaths = new[]
+        {
+            "file.bin",
+            "folder/file.bin",
+            ".hidden/file..bin",
+        };
+
+        return invalidPaths.All(path => !IsNormalizedRelativePath(path)) &&
+            validPaths.All(IsNormalizedRelativePath);
     }
 
     private static async Task<byte[]> ReadTargetAsync(IArchiveDirectory archive, string target)
@@ -518,12 +638,38 @@ internal static class Program
     Push-Location $repoRoot
     try {
         $buildExitCode = Invoke-DotnetCaptured `
-            -Arguments @('build', $helperProjectPath, '--configuration', 'Release', '--nologo', '--verbosity', 'quiet') `
+            -Arguments @(
+                'build',
+                $helperProjectPath,
+                '--configuration',
+                'Release',
+                '--artifacts-path',
+                $temporaryArtifactsRoot,
+                '--nologo',
+                '--verbosity',
+                'quiet') `
             -StandardOutputPath $buildOutputPath `
             -StandardErrorPath $buildErrorPath
         $helperBuildSucceeded = $buildExitCode -eq 0
 
-        if ($helperBuildSucceeded -and (Test-Path -LiteralPath $helperDllPath -PathType Leaf)) {
+        if ($helperBuildSucceeded) {
+            $helperBinaryRoot = Join-Path $temporaryArtifactsRoot 'bin'
+            if (Test-Path -LiteralPath $helperBinaryRoot -PathType Container) {
+                $helperDll = Get-ChildItem `
+                    -LiteralPath $helperBinaryRoot `
+                    -Filter 'ArcProbeRealFormatVerifier.dll' `
+                    -File `
+                    -Recurse |
+                    Select-Object -First 1
+                if ($null -ne $helperDll) {
+                    $helperDllPath = $helperDll.FullName
+                }
+            }
+        }
+
+        if ($helperBuildSucceeded -and
+            $null -ne $helperDllPath -and
+            (Test-Path -LiteralPath $helperDllPath -PathType Leaf)) {
             $helperExitCode = Invoke-DotnetCaptured `
                 -Arguments @($helperDllPath, $fullArchivePath, $temporaryRoot) `
                 -StandardOutputPath $helperOutputPath `
