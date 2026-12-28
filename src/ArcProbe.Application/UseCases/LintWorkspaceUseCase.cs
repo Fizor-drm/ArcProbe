@@ -132,7 +132,9 @@ public sealed class LintWorkspaceUseCase
                 baseVfs,
                 scope,
                 cancellationToken);
-            var ipsPath = request.IpsPath ?? workspace.Profile.Paths.ModCodeIpsPath;
+            var ipsPath = target.IsArchive
+                ? request.IpsPath
+                : request.IpsPath ?? workspace.Profile.Paths.ModCodeIpsPath;
             var overlay = await WorkspaceIpsOverlay.CreateAsync(
                 target.Vfs,
                 ipsPath,
@@ -235,9 +237,14 @@ public sealed class LintWorkspaceUseCase
     {
         if (!File.Exists(targetPath))
         {
+            var isArchiveTarget = baseVfs is ArchiveFileVfs;
+            var isRealArchive = baseVfs is ArchiveFileVfs archiveVfs &&
+                await archiveVfs.IsRealFormatAsync(cancellationToken);
             return new ResolvedLintTarget(
                 baseVfs,
-                SelectExplicitTarget(targetPath, scope));
+                SelectExplicitTarget(targetPath, scope),
+                isRealArchive,
+                isArchiveTarget);
         }
 
         var magic = await ReadMagicAsync(targetPath, cancellationToken);
@@ -246,13 +253,12 @@ public sealed class LintWorkspaceUseCase
             IArchiveDirectory archive = await ArchiveDirectoryFactory.OpenAsync(
                 targetPath,
                 cancellationToken);
-            var isRealArchive = archive is
-                Arc0VfsReader { IsRealFormat: true } or
-                XpckVfsReader { IsRealFormat: true };
+            var isRealArchive = ArchiveDirectoryFactory.IsRealFormat(archive);
             return new ResolvedLintTarget(
                 archive,
                 SelectArchivePaths(archive.VirtualPaths, scope, isRealArchive),
-                isRealArchive);
+                isRealArchive,
+                IsArchive: true);
         }
 
         var bytes = await File.ReadAllBytesAsync(targetPath, cancellationToken);
@@ -380,5 +386,6 @@ public sealed class LintWorkspaceUseCase
     private sealed record ResolvedLintTarget(
         IReadOnlyVfs Vfs,
         IReadOnlyList<string> VirtualPaths,
-        bool IsRealArchive = false);
+        bool IsRealArchive = false,
+        bool IsArchive = false);
 }

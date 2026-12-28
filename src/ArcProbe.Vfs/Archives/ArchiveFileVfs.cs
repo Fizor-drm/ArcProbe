@@ -23,6 +23,12 @@ public sealed class ArchiveFileVfs : IReadOnlyVfs
         return await archive.OpenReadAsync(virtualPath, cancellationToken);
     }
 
+    public async Task<bool> IsRealFormatAsync(CancellationToken cancellationToken)
+    {
+        var archive = await LoadArchiveAsync(cancellationToken);
+        return ArchiveDirectoryFactory.IsRealFormat(archive);
+    }
+
     private async Task<IArchiveDirectory> LoadArchiveAsync(CancellationToken cancellationToken)
     {
         if (_archive is not null)

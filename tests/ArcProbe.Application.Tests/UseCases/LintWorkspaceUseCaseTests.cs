@@ -7,6 +7,8 @@ using ArcProbe.Domain.Workspace;
 using ArcProbe.Inspectors.CfgBin;
 using ArcProbe.Tests.Synthetic.Archives;
 using ArcProbe.Tests.Synthetic.CfgBin;
+using ArcProbe.Tests.Synthetic.Ips;
+using ArcProbe.Vfs.Archives;
 
 namespace ArcProbe.Application.Tests.UseCases;
 
@@ -342,11 +344,63 @@ public sealed class LintWorkspaceUseCaseTests
     [Fact]
     public async Task ExecuteRequestAutoScopeRecognizesStandaloneXfspWithoutInspectingSyntheticAssets()
     {
-        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var workspace = UseCaseTestData.CreateWorkspace(
+            modCodeIpsPath: "synthetic/profile-code.ips");
         var archive = CreateRealXpckArchive(isXfsp: true);
         var archivePath = Path.Combine(
             Path.GetTempPath(),
             $"arcprobe-lint-standalone-xfsp-{Guid.NewGuid():N}.xk");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var ipsReadCount = 0;
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector],
+                (_, _) =>
+                {
+                    ipsReadCount++;
+                    return Task.FromResult(Array.Empty<byte>());
+                });
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AutoScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Equal(0, ipsReadCount);
+            Assert.Empty(result.Diagnostics);
+            Assert.Empty(inspector.Contexts);
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("assets/layout.xa", false, "ANMC")]
+    [InlineData("assets/pack.pck", true, null)]
+    [InlineData("assets/model.xc", true, null)]
+    public async Task ExecuteRequestAllScopeRoutesRealArc0VirtualPathsByAssetKind(
+        string targetVirtualPath,
+        bool expectedInspected,
+        string? expectedCodec)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets", "layout.xa", [0x01])
+            .AddFile("assets", "pack.pck", [0x02])
+            .AddFile("assets", "model.xc", [0x03])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-real-arc0-virtual-{Guid.NewGuid():N}.fa");
         await File.WriteAllBytesAsync(archivePath, archive);
         try
         {
@@ -358,18 +412,128 @@ public sealed class LintWorkspaceUseCaseTests
             var result = await useCase.ExecuteAsync(
                 new LintWorkspaceRequest(
                     "synthetic.profile.json",
-                    archivePath,
-                    Scope: LintWorkspaceRequest.AutoScope),
-                new FixtureVfs(),
+                    targetVirtualPath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new ArchiveFileVfs(archivePath),
                 CancellationToken.None);
 
             Assert.Equal("PASS", result.Status);
-            Assert.Empty(result.Diagnostics);
-            Assert.Empty(inspector.Contexts);
+            if (expectedInspected)
+            {
+                Assert.Empty(result.Diagnostics);
+                Assert.Equal(
+                    [targetVirtualPath],
+                    inspector.Contexts.Select(context => context.VirtualPath));
+            }
+            else
+            {
+                Assert.Empty(inspector.Contexts);
+                var diagnostic = Assert.Single(result.Diagnostics);
+                Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+                Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                Assert.Equal(targetVirtualPath, diagnostic.Location);
+                Assert.Contains(expectedCodec!, diagnostic.Actual, StringComparison.Ordinal);
+            }
         }
         finally
         {
             File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestArchiveTargetDoesNotApplyProfileModCodeIpsFallback()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(
+            modCodeIpsPath: "synthetic/profile-code.ips");
+        var archive = new Level5XpckArchiveBuilder()
+            .AddFile("code.bin", [0x01, 0x02, 0x03, 0x04])
+            .AddFile("ui/layout.xa", [0x05])
+            .AddFile("ui/pack.pck", [0x06])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-archive-ips-fallback-{Guid.NewGuid():N}.xpck");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var ipsReadCount = 0;
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector],
+                (_, _) =>
+                {
+                    ipsReadCount++;
+                    return Task.FromResult(Array.Empty<byte>());
+                });
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Equal(0, ipsReadCount);
+            Assert.Equal(
+                ["code.bin", "ui/pack.pck"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+            var diagnostic = Assert.Single(result.Diagnostics);
+            Assert.Equal(LintWorkspaceUseCase.UnsupportedRealAssetSkipCode, diagnostic.Code);
+            Assert.Equal("ui/layout.xa", diagnostic.Location);
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestNonArchiveTargetPreservesProfileModCodeIpsFallback()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(
+            modCodeIpsPath: "synthetic/profile-code.ips");
+        var directory = Directory.CreateTempSubdirectory("arcprobe-lint-nonarchive-ips-");
+        var targetPath = Path.Combine(directory.FullName, "code.bin");
+        try
+        {
+            await File.WriteAllBytesAsync(targetPath, [0x01, 0x02, 0x03, 0x04]);
+            var patchBytes = new SyntheticIpsBuilder()
+                .AddReplacement(1, [0xaa, 0xbb])
+                .Build();
+            var inspector = new RecordingInspector([]);
+            string? requestedIpsPath = null;
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector],
+                (path, _) =>
+                {
+                    requestedIpsPath = path;
+                    return Task.FromResult(patchBytes);
+                });
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    targetPath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Equal("synthetic/profile-code.ips", requestedIpsPath);
+            var context = Assert.Single(inspector.Contexts);
+            Assert.Equal("code.bin", context.VirtualPath);
+            Assert.Equal(
+                new byte[] { 0x01, 0xaa, 0xbb, 0x04 },
+                await ReadAllAsync(context.Vfs, "code.bin"));
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
         }
     }
 
@@ -558,6 +722,14 @@ public sealed class LintWorkspaceUseCaseTests
             .AddFile("ui/layout.xa", [0x01])
             .AddFile("ui/texture.xi", [0x02])
             .Build();
+    }
+
+    private static async Task<byte[]> ReadAllAsync(IReadOnlyVfs vfs, string virtualPath)
+    {
+        await using var stream = await vfs.OpenReadAsync(virtualPath, CancellationToken.None);
+        using var buffer = new MemoryStream();
+        await stream.CopyToAsync(buffer, CancellationToken.None);
+        return buffer.ToArray();
     }
 
     private static byte[] CreateRealCfg()

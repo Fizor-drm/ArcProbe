@@ -10,6 +10,14 @@ public static class ArchiveDirectoryFactory
              header[..4].SequenceEqual("XFSP"u8));
     }
 
+    public static bool IsRealFormat(IArchiveDirectory archive)
+    {
+        ArgumentNullException.ThrowIfNull(archive);
+        return archive is
+            Arc0VfsReader { IsRealFormat: true } or
+            XpckVfsReader { IsRealFormat: true };
+    }
+
     public static async Task<IArchiveDirectory> OpenAsync(
         string archivePath,
         CancellationToken cancellationToken)
