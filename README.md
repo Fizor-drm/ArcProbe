@@ -69,6 +69,18 @@ To run it from another current directory, pass an absolute path to the script:
 powershell -NoProfile -ExecutionPolicy Bypass -File 'C:\path\to\ArcProbe\build\verify-phase3.ps1'
 ```
 
+## Local real-format verification
+
+Real title data is an opt-in local input and is never copied into the repository or required by the synthetic gates. Supply the absolute path to a real `ARC0` archive to verify the production archive reader, the two observed CFG target paths, real CFG parsing, and `cfg` plus `auto` lint behavior:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File build/verify-real-format.ps1 -ArchivePath '<absolute-path-to-yw2_a.fa>'
+```
+
+The script checks that the input length, `LastWriteTimeUtc`, and SHA-256 remain unchanged. It creates a temporary verification harness under the system temporary directory, removes it when finished, and reports only counts, structural offsets, compression method codes, hashes, booleans, diagnostic codes, and the aggregate result. It never prints game strings, full virtual paths, payload bytes, or hexadecimal dumps.
+
+Real `.xi` (IMGC) and `.xa` (ANMC) assets remain informational skips because those codecs are still synthetic-only. Lint's `all` scope reports them with `L5-LINT-SKIP-001`; the `cfg` and `auto` scopes lint migrated real `.cfg.bin` assets without treating unmigrated `.xi` or `.xa` entries as format errors.
+
 ## MCP server
 
 Build the solution, then start the line-delimited JSON-RPC server over stdio with an explicit workspace profile:
