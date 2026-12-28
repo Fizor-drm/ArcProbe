@@ -26,7 +26,7 @@ public sealed class CfgBinInspector : IInspector
         }
 
         cancellationToken.ThrowIfCancellationRequested();
-        var document = SelectReader(bytes).Parse(bytes);
+        var document = ParseDocument(bytes);
         var diagnostics = new List<Diagnostic>();
         foreach (var issue in document.StructuralIssues)
         {
@@ -58,28 +58,35 @@ public sealed class CfgBinInspector : IInspector
         return Array.AsReadOnly(diagnostics.ToArray());
     }
 
-    private static ICfgBinDocumentReader SelectReader(ReadOnlySpan<byte> bytes)
+    private static CfgBinDocument ParseDocument(ReadOnlyMemory<byte> bytes)
     {
-        if (bytes.Length >= 4 && bytes[..4].SequenceEqual("RDBN"u8))
+        var span = bytes.Span;
+        if (Level5CfgBinaryCodec.HasCompleteSyntheticT2bContract(span))
         {
-            return new RdbnDocumentReader();
+            return new T2bReader().Parse(bytes);
         }
 
-        return new T2bDocumentReader();
-    }
+        if (Level5CfgBinaryCodec.HasCompleteSyntheticRdbnContract(span))
+        {
+            return new RdbnReader().Parse(bytes);
+        }
 
-    private interface ICfgBinDocumentReader
-    {
-        CfgBinDocument Parse(ReadOnlyMemory<byte> bytes);
-    }
+        var codec = new Level5CfgBinaryCodec();
+        if (span.Length >= 4 && span[..4].SequenceEqual("RDBN"u8))
+        {
+            return codec.ParseUnsupportedRdbn(bytes);
+        }
 
-    private sealed class T2bDocumentReader : ICfgBinDocumentReader
-    {
-        public CfgBinDocument Parse(ReadOnlyMemory<byte> bytes) => new T2bReader().Parse(bytes);
-    }
+        if (Level5CfgBinaryCodec.TryParseRealLayoutEvidence(bytes, out var document))
+        {
+            return document;
+        }
 
-    private sealed class RdbnDocumentReader : ICfgBinDocumentReader
-    {
-        public CfgBinDocument Parse(ReadOnlyMemory<byte> bytes) => new RdbnReader().Parse(bytes);
+        if (span.Length >= 4 && span[..4].SequenceEqual("T2B\0"u8))
+        {
+            return codec.ParseUnsupportedT2b(bytes);
+        }
+
+        return codec.ParseUnsupportedHeader(bytes);
     }
 }

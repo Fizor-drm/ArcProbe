@@ -217,11 +217,10 @@ public sealed class WorkspaceArchiveUiTraceAssetSource : IUiTraceAssetSource
         foreach (var archivePath in archivePaths)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var bytes = await File.ReadAllBytesAsync(archivePath, cancellationToken);
-            var isXpck = bytes.Length >= 4 && bytes.AsSpan(0, 4).SequenceEqual("XPCK"u8);
-            IArchiveDirectory directory = isXpck
-                ? new XpckVfsReader(bytes)
-                : new Arc0VfsReader(bytes);
+            IArchiveDirectory directory = await ArchiveDirectoryFactory.OpenAsync(
+                archivePath,
+                cancellationToken);
+            var isXpck = directory is XpckVfsReader;
             var scheme = isXpck ? "xpck" : "arc0";
             var archiveName = Path.GetFileName(archivePath);
             foreach (var virtualPath in directory.VirtualPaths)

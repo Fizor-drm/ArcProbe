@@ -13,16 +13,7 @@ public static class AlignmentLinter
         ArgumentNullException.ThrowIfNull(document);
         ArgumentException.ThrowIfNullOrWhiteSpace(virtualPath);
 
-        var boundaries = new (string Name, int Offset)[]
-        {
-            ("entry region start", document.EntryRegionOffset),
-            ("entry region end", checked(document.EntryRegionOffset + document.EntryRegionLength)),
-            ("string table start", document.StringTableOffset),
-            ("string table end", checked(document.StringTableOffset + document.StringTableLength)),
-            ("footer start", document.FooterOffset),
-            ("file length", document.OriginalBytes.Length),
-        };
-        var misaligned = boundaries
+        var misaligned = document.AlignmentBoundaries
             .Where(boundary => boundary.Offset % Alignment != 0)
             .ToArray();
 
@@ -36,8 +27,11 @@ public static class AlignmentLinter
             "; ",
             misaligned.Select(boundary => FormattableString.Invariant(
                 $"{boundary.Name} at 0x{boundary.Offset:X8} (misaligned by {boundary.Offset % Alignment} bytes)")));
+        var prefix = document.Format == CfgBinFormat.Level5
+            ? "L5-T2B"
+            : CfgBinDiagnosticFormatting.Prefix(document.Format);
         var diagnostic = new Diagnostic(
-            CfgBinDiagnosticFormatting.Prefix(document.Format) + "-ALIGN-001",
+            prefix + "-ALIGN-001",
             DiagnosticSeverity.Error,
             CfgBinDiagnosticFormatting.Location(virtualPath, anchor),
             "all CfgBin section starts and ends, the footer start, and file length aligned to 16-byte boundaries",

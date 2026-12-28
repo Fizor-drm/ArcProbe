@@ -4,7 +4,9 @@ using ArcProbe.Application.Workspace;
 using ArcProbe.Domain.Contracts;
 using ArcProbe.Domain.Diagnostics;
 using ArcProbe.Domain.Workspace;
+using ArcProbe.Inspectors.CfgBin;
 using ArcProbe.Tests.Synthetic.Archives;
+using ArcProbe.Tests.Synthetic.CfgBin;
 
 namespace ArcProbe.Application.Tests.UseCases;
 
@@ -155,6 +157,213 @@ public sealed class LintWorkspaceUseCaseTests
         }
     }
 
+    [Fact]
+    public async Task ExecuteRequestLoadsCompressedLevel5ArchiveThroughStreamingFactory()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("data", "a.cfg.bin", [0x01])
+            .AddFile("data", "b.bin", [0x02])
+            .WithMethods(3, 0, 2, 1)
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-level5-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: "auto"),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal(
+                ["data/a.cfg.bin"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("cfg")]
+    [InlineData("auto")]
+    public async Task ExecuteRequestScopeOnMixedRealArchiveSelectsOnlyRealCfgTargets(string scope)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = CreateMixedRealArchive();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-mixed-level5-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: scope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.True(
+                result.ErrorCount == 0,
+                string.Join(" | ", result.Diagnostics.Select(diagnostic =>
+                    $"{diagnostic.Code}: {diagnostic.Actual}")));
+            Assert.Empty(result.Diagnostics);
+            Assert.Equal(
+                ["assets/mixed.cfg.bin"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestAllScopeReportsDeterministicInformationalSkipsForUnmigratedRealAssets()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = CreateMixedRealArchive();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-mixed-level5-all-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector, new CfgBinInspector()]);
+
+            var result = await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal("PASS", result.Status);
+            Assert.Equal(0, result.ErrorCount);
+            Assert.Equal(
+                ["assets/mixed.cfg.bin"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+            Assert.Collection(
+                result.Diagnostics,
+                diagnostic =>
+                {
+                    Assert.Equal("L5-LINT-SKIP-001", diagnostic.Code);
+                    Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                    Assert.Equal("assets/ui/layout.xa", diagnostic.Location);
+                    Assert.Contains("ANMC", diagnostic.Actual, StringComparison.Ordinal);
+                },
+                diagnostic =>
+                {
+                    Assert.Equal("L5-LINT-SKIP-001", diagnostic.Code);
+                    Assert.Equal(DiagnosticSeverity.Info, diagnostic.Severity);
+                    Assert.Equal("assets/ui/texture.xi", diagnostic.Location);
+                    Assert.Contains("IMGC", diagnostic.Actual, StringComparison.Ordinal);
+                });
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Theory]
+    [InlineData("cfg")]
+    [InlineData("auto")]
+    public async Task ExecuteRequestScopeRequiresDotCfgBinSuffixForRealArchives(string scope)
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new Level5Arc0ArchiveBuilder()
+            .AddFile("assets", "mixed.cfg.bin", CreateRealCfg())
+            .AddFile("assets", "notcfg.bin", [0x01])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-level5-suffix-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: scope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal(
+                ["assets/mixed.cfg.bin"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
+    [Fact]
+    public async Task ExecuteRequestAllScopePreservesSyntheticArchiveAssetInspection()
+    {
+        var workspace = UseCaseTestData.CreateWorkspace(modCodeIpsPath: null);
+        var archive = new SyntheticArc0Builder()
+            .AddFile("ui/layout.xa", [0x01])
+            .AddFile("ui/texture.xi", [0x02])
+            .Build();
+        var archivePath = Path.Combine(
+            Path.GetTempPath(),
+            $"arcprobe-lint-synthetic-assets-{Guid.NewGuid():N}.fa");
+        await File.WriteAllBytesAsync(archivePath, archive);
+        try
+        {
+            var inspector = new RecordingInspector([]);
+            var useCase = new LintWorkspaceUseCase(
+                new FixtureWorkspaceLoader(workspace),
+                [inspector]);
+
+            await useCase.ExecuteAsync(
+                new LintWorkspaceRequest(
+                    "synthetic.profile.json",
+                    archivePath,
+                    Scope: LintWorkspaceRequest.AllScope),
+                new FixtureVfs(),
+                CancellationToken.None);
+
+            Assert.Equal(
+                ["ui/layout.xa", "ui/texture.xi"],
+                inspector.Contexts.Select(context => context.VirtualPath));
+        }
+        finally
+        {
+            File.Delete(archivePath);
+        }
+    }
+
     [Theory]
     [InlineData("cfg", false)]
     [InlineData("all", true)]
@@ -208,6 +417,27 @@ public sealed class LintWorkspaceUseCaseTests
             Stream stream = new MemoryStream([0x01], writable: false);
             return Task.FromResult(stream);
         }
+    }
+
+    private static byte[] CreateMixedRealArchive()
+    {
+        return new Level5Arc0ArchiveBuilder()
+            .AddFile("assets", "mixed.cfg.bin", CreateRealCfg())
+            .AddFile("assets/ui", "layout.xa", [0x01])
+            .AddFile("assets/ui", "texture.xi", [0x02])
+            .Build();
+    }
+
+    private static byte[] CreateRealCfg()
+    {
+        var builder = new Level5CfgBinBuilder();
+        var stringOffset = builder.AddString("fixture-value");
+        return builder
+            .AddEntry(
+                "fixture-entry",
+                SyntheticLevel5CfgValue.String(stringOffset),
+                SyntheticLevel5CfgValue.Integer(7))
+            .Build();
     }
 
     private sealed class FixtureWorkspaceLoader(WorkspaceContext workspace) : IWorkspaceLoader
