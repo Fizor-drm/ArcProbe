@@ -109,7 +109,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
                 cancellationToken).ConfigureAwait(false);
             var header = ParseHeader(headerBytes, archiveLength);
 
-            var rowBytes = new byte[checked(header.MemberCount * header.RowLength)];
+            var rowBytes = new byte[checked((header.RawRowsLength + 3) & ~3)];
             stream.Position = header.RowsOffset;
             await ReadExactlyAsync(
                 stream,
@@ -118,6 +118,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
                 "rows",
                 header.RowsOffset,
                 cancellationToken).ConfigureAwait(false);
+            ValidateRowTablePadding(header, rowBytes);
 
             var encodedNames = new byte[checked((int)header.NamesLength)];
             stream.Position = header.NamesOffset;
@@ -421,14 +422,17 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
                 $"The row table starts at 0x{rowsOffset:X}; the required offset is 0x{HeaderLength:X}.");
         }
 
-        var expectedRowsLength = checked((long)memberCount * rowLength);
+        // XPCK rows are 12 bytes. XFSP rows are 10 bytes, so an odd count ends two bytes
+        // into a four-byte header word; its table includes two zero padding bytes.
+        var rawRowsLength = checked((long)memberCount * rowLength);
+        var expectedRowsLength = checked((rawRowsLength + 3) & ~3L);
         if (rowsLength != expectedRowsLength)
         {
             throw Failure(
                 expectedFormat,
                 "header",
                 12,
-                $"The row table length {rowsLength} does not match {memberCount} rows of {rowLength} bytes.");
+                $"The row table length {rowsLength} does not match {memberCount} rows of {rowLength} bytes padded to whole four-byte header words ({expectedRowsLength} bytes).");
         }
 
         var expectedNamesOffset = checked(rowsOffset + rowsLength);
@@ -467,6 +471,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
             rowLength,
             hashLength,
             memberCount,
+            checked((int)rawRowsLength),
             rowsOffset,
             namesOffset,
             dataOffset,
@@ -498,6 +503,21 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
                     "name-table-padding",
                     checked(header.NamesOffset + position),
                     "The name-table padding contains a nonzero byte.");
+            }
+        }
+    }
+
+    private static void ValidateRowTablePadding(Header header, ReadOnlySpan<byte> rowBytes)
+    {
+        for (var position = header.RawRowsLength; position < rowBytes.Length; position++)
+        {
+            if (rowBytes[position] != 0)
+            {
+                throw Failure(
+                    header.ExpectedFormat,
+                    "row-table-padding",
+                    checked(header.RowsOffset + position),
+                    $"The XFSP row-table padding at relative offset 0x{position:X} contains a nonzero byte.");
             }
         }
     }
@@ -609,6 +629,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
             path.Length > MaximumPathBytes ||
             path[0] == '/' ||
             path[^1] == '/' ||
+            path.Contains(':', StringComparison.Ordinal) ||
             path.Contains('\\', StringComparison.Ordinal) ||
             IsDriveQualified(path) ||
             path.Any(char.IsControl))
@@ -671,13 +692,13 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
             var expectedHash = header.IsXfsp
                 ? ComputeCrc16(name.EncodedName)
                 : ComputeCrc32(name.EncodedName);
-            if (hash == 0)
+            if (hash == 0 && !header.IsXfsp)
             {
                 throw Failure(
                     header.ExpectedFormat,
                     "row",
                     rowOffset,
-                    $"Row {index} has hash 0, which cannot be found by the archive lookup.");
+                    $"Row {index} has reserved CRC-32 hash 0, which cannot be found by the archive lookup.");
             }
 
             if (hash != expectedHash)
@@ -722,7 +743,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
         IReadOnlyList<ParsedRow> rows)
     {
         var entries = new Dictionary<string, Entry>(rows.Count, StringComparer.Ordinal);
-        var orderedRows = rows.OrderBy(row => row.Name.TableIndex).ToArray();
+        var orderedRows = rows.OrderBy(row => row.RelativeOffset).ToArray();
         var previousEnd = 0L;
         foreach (var row in orderedRows)
         {
@@ -736,7 +757,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
                     $"The payload range for row {row.Index} reaches 0x{relativeEnd:X}, outside the declared payload section of {header.DataLength} bytes.");
             }
 
-            if (row.RelativeOffset < previousEnd)
+            if (row.Length > 0 && row.RelativeOffset < previousEnd)
             {
                 throw Failure(
                     header.ExpectedFormat,
@@ -760,7 +781,10 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
                     $"Row {row.Index} duplicates an existing normalized member path.");
             }
 
-            previousEnd = relativeEnd;
+            if (row.Length > 0)
+            {
+                previousEnd = relativeEnd;
+            }
         }
 
         return entries;
@@ -891,6 +915,7 @@ public sealed class Level5XpckDirectory : IArchiveDirectory
         int RowLength,
         int HashLength,
         int MemberCount,
+        int RawRowsLength,
         long RowsOffset,
         long NamesOffset,
         long DataOffset,

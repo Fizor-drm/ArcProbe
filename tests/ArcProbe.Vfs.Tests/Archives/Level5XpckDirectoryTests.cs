@@ -66,6 +66,89 @@ public sealed class Level5XpckDirectoryTests
     }
 
     [Fact]
+    public async Task OpenAsyncAllowsPayloadOrderDifferentFromNameOrder()
+    {
+        var bytes = new Level5XpckArchiveBuilder()
+            .AddFile("data/a.bin", [0xa1])
+            .AddFile("data/b.bin", [0xb2])
+            .WithPayloadOrder("data/b.bin", "data/a.bin")
+            .Build();
+        await using var archive = await TemporaryArchive.CreateAsync(bytes);
+
+        var reader = await XpckVfsReader.OpenAsync(archive.Path, CancellationToken.None);
+
+        Assert.Equal(["data/a.bin", "data/b.bin"], reader.VirtualPaths);
+        await using var first = await reader.OpenReadAsync("data/a.bin", CancellationToken.None);
+        await using var second = await reader.OpenReadAsync("data/b.bin", CancellationToken.None);
+        Assert.Equal(new byte[] { 0xa1 }, await ReadAllAsync(first));
+        Assert.Equal(new byte[] { 0xb2 }, await ReadAllAsync(second));
+    }
+
+    [Fact]
+    public async Task OpenAsyncAcceptsXfspRowWhoseCrc16IsZero()
+    {
+        var bytes = new Level5XpckArchiveBuilder(isXfsp: true)
+            .AddFile(")e@", [0x01])
+            .AddFile("z.xk", [0x02])
+            .WithNameTableMethod(0)
+            .Build();
+        Assert.Equal(0, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(20, 2)));
+        await using var archive = await TemporaryArchive.CreateAsync(bytes, ".xk");
+
+        var reader = await XpckVfsReader.OpenAsync(archive.Path, CancellationToken.None);
+
+        Assert.Equal([")e@", "z.xk"], reader.VirtualPaths);
+        var verification = await reader.VerifyMemberAsync(")e@", CancellationToken.None);
+        Assert.Equal(1, verification.BytesRead);
+    }
+
+    [Fact]
+    public async Task OpenAsyncAcceptsOddXfspRowTableWithWordPadding()
+    {
+        var bytes = new Level5XpckArchiveBuilder(isXfsp: true)
+            .AddFile("sky/one.xk", [0x01])
+            .AddFile("sky/two.xk", [0x02])
+            .AddFile("sky/three.xk", [0x03])
+            .WithNameTableMethod(0)
+            .Build();
+        Assert.Equal(32, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(12, 2)) << 2);
+        Assert.Equal(52, BinaryPrimitives.ReadUInt16LittleEndian(bytes.AsSpan(8, 2)) << 2);
+        Assert.Equal(new byte[] { 0x00, 0x00 }, bytes[50..52]);
+        await using var archive = await TemporaryArchive.CreateAsync(bytes, ".xk");
+
+        var reader = await XpckVfsReader.OpenAsync(archive.Path, CancellationToken.None);
+
+        Assert.Equal(3, reader.VirtualPaths.Count);
+        var verification = await reader.VerifyAllMembersAsync(CancellationToken.None);
+        Assert.Equal(3, verification.Count);
+    }
+
+    [Fact]
+    public async Task OpenAsyncRejectsMalformedOddXfspRowTablePaddingAndLength()
+    {
+        var valid = new Level5XpckArchiveBuilder(isXfsp: true)
+            .AddFile("sky/one.xk", [0x01])
+            .AddFile("sky/two.xk", [0x02])
+            .AddFile("sky/three.xk", [0x03])
+            .WithNameTableMethod(0)
+            .Build();
+        var nonzeroPadding = valid.ToArray();
+        nonzeroPadding[50] = 0x7f;
+        var shortRows = valid.ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(shortRows.AsSpan(12, 2), 7);
+        var longRows = valid.ToArray();
+        BinaryPrimitives.WriteUInt16LittleEndian(longRows.AsSpan(12, 2), 9);
+
+        var paddingException = await AssertRejectedAsync(nonzeroPadding);
+        var shortException = await AssertRejectedAsync(shortRows);
+        var longException = await AssertRejectedAsync(longRows);
+
+        Assert.Contains("row-table-padding", paddingException.ToDiagnostic().Location, StringComparison.Ordinal);
+        Assert.Contains("four-byte", shortException.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("four-byte", longException.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task OpenAsyncDecodesUtf8AndCp932MemberNames()
     {
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
@@ -285,6 +368,20 @@ public sealed class Level5XpckDirectoryTests
         Assert.Contains("normalized", traversalException.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("UTF-8", encodingException.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("CP932", encodingException.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task OpenAsyncRejectsColonQualifiedPathSegment()
+    {
+        var bytes = new Level5XpckArchiveBuilder()
+            .AddFile("safe.bin", [0x01])
+            .WithNameTableMethod(0)
+            .WithDecodedNameTableTransform(_ => "dir/a:b\0"u8.ToArray())
+            .Build();
+
+        var exception = await AssertRejectedAsync(bytes);
+
+        Assert.Contains("normalized", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]

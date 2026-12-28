@@ -10,6 +10,7 @@ public sealed class Level5XpckArchiveBuilder
     private int _nameTableMethod = 1;
     private Func<byte[], byte[]>? _nameTableTransform;
     private Func<byte[], byte[]>? _rowTableTransform;
+    private IReadOnlyList<byte[]>? _payloadOrder;
     private bool _unsortedRows;
     private bool _overlappingPayloads;
 
@@ -69,6 +70,15 @@ public sealed class Level5XpckArchiveBuilder
         return this;
     }
 
+    public Level5XpckArchiveBuilder WithPayloadOrder(params string[] names)
+    {
+        ArgumentNullException.ThrowIfNull(names);
+        _payloadOrder = names
+            .Select(name => System.Text.Encoding.UTF8.GetBytes(name))
+            .ToArray();
+        return this;
+    }
+
     public byte[] Build()
     {
         if (_members.Count is 0 or > 0x0fff)
@@ -77,11 +87,8 @@ public sealed class Level5XpckArchiveBuilder
         }
 
         var rowLength = _isXfsp ? 10 : 12;
-        var rowsLength = checked(_members.Count * rowLength);
-        if ((rowsLength & 3) != 0)
-        {
-            throw new InvalidOperationException("The fixture row table must occupy whole four-byte header words.");
-        }
+        var rawRowsLength = checked(_members.Count * rowLength);
+        var rowsLength = AlignToFour(rawRowsLength);
 
         var names = _members
             .OrderBy(member => member.NameBytes, ByteArrayComparer.Instance)
@@ -103,6 +110,8 @@ public sealed class Level5XpckArchiveBuilder
         {
             rows = _rowTableTransform(rows);
         }
+
+        Array.Resize(ref rows, rowsLength);
 
         if (_unsortedRows && rows.Length >= rowLength * 2)
         {
@@ -158,8 +167,9 @@ public sealed class Level5XpckArchiveBuilder
             return overlapping;
         }
 
+        var payloadMembers = OrderPayloadMembers(members);
         using var data = new MemoryStream();
-        foreach (var member in members)
+        foreach (var member in payloadMembers)
         {
             member.PayloadOffset = checked((uint)data.Length);
             data.Write(member.Payload);
@@ -169,6 +179,32 @@ public sealed class Level5XpckArchiveBuilder
         }
 
         return data.ToArray();
+    }
+
+    private IReadOnlyList<MemberSpec> OrderPayloadMembers(IReadOnlyList<MemberSpec> members)
+    {
+        if (_payloadOrder is null)
+        {
+            return members;
+        }
+
+        var remaining = members.ToList();
+        var ordered = new List<MemberSpec>(members.Count);
+        foreach (var name in _payloadOrder)
+        {
+            var index = remaining.FindIndex(member =>
+                member.NameBytes.AsSpan().SequenceEqual(name));
+            if (index < 0)
+            {
+                throw new InvalidOperationException("The payload order names a member that is not in the fixture.");
+            }
+
+            ordered.Add(remaining[index]);
+            remaining.RemoveAt(index);
+        }
+
+        ordered.AddRange(remaining);
+        return ordered;
     }
 
     private byte[] BuildRows(IReadOnlyList<MemberSpec> members, int rowLength)
