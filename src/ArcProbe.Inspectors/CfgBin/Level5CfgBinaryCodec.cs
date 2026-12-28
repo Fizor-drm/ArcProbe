@@ -19,16 +19,40 @@ public sealed class Level5CfgBinaryCodec
     public CfgBinDocument Parse(ReadOnlyMemory<byte> bytes) => Parse(bytes.ToArray());
 
     public CfgBinDocument ParseUnsupportedRdbn(ReadOnlyMemory<byte> bytes)
+        => ParseUnsupported(
+            bytes,
+            "L5-CFG-LEVEL5-UNSUPPORTED-RDBN",
+            "the complete 32-byte synthetic RDBN header contract",
+            "an RDBN or RDBNP header that does not match the synthetic contract",
+            "Use a dedicated real RDBN codec; do not reinterpret this file as the synthetic fixture format.");
+
+    public CfgBinDocument ParseUnsupportedT2b(ReadOnlyMemory<byte> bytes)
+        => ParseUnsupported(
+            bytes,
+            "L5-CFG-LEVEL5-UNSUPPORTED-T2B",
+            "the complete synthetic T2B header and footer contract",
+            "a T2B-prefixed input that does not match the synthetic contract",
+            "Use a valid synthetic T2B fixture or a complete real Level-5 CfgBin layout.");
+
+    public CfgBinDocument ParseUnsupportedHeader(ReadOnlyMemory<byte> bytes)
+        => ParseUnsupported(
+            bytes,
+            "L5-CFG-LEVEL5-UNSUPPORTED-HEADER",
+            "a complete real Level-5 CfgBin layout or a complete synthetic T2B/RDBN header",
+            "unrecognized or incomplete CfgBin structure",
+            "Restore a complete supported header, section layout, and footer before inspection.");
+
+    private static CfgBinDocument ParseUnsupported(
+        ReadOnlyMemory<byte> bytes,
+        string code,
+        string expected,
+        string actual,
+        string remediationHint)
     {
         var originalBytes = bytes.ToArray();
         var issues = new List<CfgBinStructuralIssue>
         {
-            new(
-                IssuePrefix + "-UNSUPPORTED-RDBN",
-                0,
-                "the complete 32-byte synthetic RDBN header contract",
-                "an RDBN or RDBNP header that does not match the synthetic contract",
-                "Use a dedicated real RDBN codec; do not reinterpret this file as the synthetic fixture format."),
+            new(code, 0, expected, actual, remediationHint),
         };
         return CreateDocument(
             originalBytes,
@@ -54,38 +78,30 @@ public sealed class Level5CfgBinaryCodec
 
     internal static bool HasLayoutEvidence(ReadOnlySpan<byte> bytes)
     {
-        if (bytes.Length < EntryHeaderLength + ChecksumHeaderLength + FooterLength ||
-            (bytes.Length >= 4 && bytes[..4].SequenceEqual("RDBN"u8)))
-        {
-            return false;
-        }
-
-        var footerOffset = bytes.Length - FooterLength;
-        if (BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(footerOffset, 4)) == FooterMagic)
-        {
-            return true;
-        }
-
-        var stringOffset = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(4, 4));
-        var stringLength = BinaryPrimitives.ReadUInt32LittleEndian(bytes.Slice(8, 4));
-        var stringEnd = (long)stringOffset + stringLength;
-        var checksumOffset = Align16(stringEnd);
-        if (stringOffset < EntryHeaderLength ||
-            stringEnd > footerOffset ||
-            checksumOffset < 0 ||
-            checksumOffset > footerOffset - ChecksumHeaderLength)
-        {
-            return false;
-        }
-
-        var checksumSize = BinaryPrimitives.ReadUInt32LittleEndian(
-            bytes.Slice((int)checksumOffset, 4));
-        return (long)checksumSize == footerOffset - checksumOffset;
+        var document = new Level5CfgBinaryCodec().Parse(bytes.ToArray());
+        return HasCompleteRealLayoutEvidence(document);
     }
 
-    internal static bool HasCompleteSyntheticRdbnContract(ReadOnlySpan<byte> bytes)
+    internal static bool TryParseRealLayoutEvidence(
+        ReadOnlyMemory<byte> bytes,
+        out CfgBinDocument document)
     {
-        if (bytes.Length < 32 || !bytes[..4].SequenceEqual("RDBN"u8))
+        document = new Level5CfgBinaryCodec().Parse(bytes);
+        return HasCompleteRealLayoutEvidence(document);
+    }
+
+    internal static bool HasCompleteSyntheticT2bContract(ReadOnlySpan<byte> bytes) =>
+        HasCompleteSyntheticContract(bytes, "T2B\0"u8, "T2B"u8);
+
+    internal static bool HasCompleteSyntheticRdbnContract(ReadOnlySpan<byte> bytes) =>
+        HasCompleteSyntheticContract(bytes, "RDBN"u8, "RDBN"u8);
+
+    private static bool HasCompleteSyntheticContract(
+        ReadOnlySpan<byte> bytes,
+        ReadOnlySpan<byte> headerMagic,
+        ReadOnlySpan<byte> footerMagic)
+    {
+        if (bytes.Length < 32 || !bytes[..4].SequenceEqual(headerMagic))
         {
             return false;
         }
@@ -104,19 +120,27 @@ public sealed class Level5CfgBinaryCodec
 
         if ((long)entryOffset + entryLength != stringOffset ||
             (long)stringOffset + stringLength > footerOffset ||
-            (long)footerOffset + FooterLength > bytes.Length)
+            (long)footerOffset + FooterLength != bytes.Length)
         {
             return false;
         }
 
         var footer = bytes.Slice((int)footerOffset, FooterLength);
         return footer[0] == 0x01 &&
-            footer[1] == (byte)'R' &&
-            footer[2] == (byte)'D' &&
-            footer[3] == (byte)'B' &&
-            footer[4] == (byte)'N' &&
-            footer[5] == 0xFE;
+            footer.Slice(1, footerMagic.Length).SequenceEqual(footerMagic) &&
+            footer[1 + footerMagic.Length] == 0xFE;
     }
+
+    private static bool HasCompleteRealLayoutEvidence(CfgBinDocument document) =>
+        document.TextEncoding != CfgBinTextEncoding.Unknown &&
+        document.EncodingId.HasValue &&
+        document.Checksum is not null &&
+        document.ParseStatus.HasValidHeader &&
+        document.ParseStatus.HasValidEntryRegion &&
+        document.ParseStatus.HasValidStringTable &&
+        document.ParseStatus.HasValidFooterRange &&
+        document.ParseStatus.EntriesParsed &&
+        document.StructuralIssues.All(issue => issue.Code == IssuePrefix + "-CHECKSUM-001");
 
     private static CfgBinDocument Parse(byte[] originalBytes)
     {
@@ -229,55 +253,14 @@ public sealed class Level5CfgBinaryCodec
         var stringOffset = checked((int)declaredStringOffset);
         var stringLength = checked((int)declaredStringLength);
         var stringEnd = checked((int)stringEndLong);
-        if (!TrySelectEntryLayout(
-                originalBytes,
-                declaredEntryCount,
-                stringOffset,
-                out var entryCandidate))
-        {
-            issues.Add(new CfgBinStructuralIssue(
-                IssuePrefix + "-STRUCT-001",
-                EntryHeaderLength,
-                "complete 4-byte or 8-byte value entries ending within 15 bytes of the string data",
-                $"{declaredEntryCount} declared entries before string offset 0x{stringOffset:X8}",
-                "Restore the entry count, packed type bytes, values, and alignment before the string data."));
-            return CreateDocument(
-                originalBytes,
-                0,
-                EntryHeaderLength,
-                EntryHeaderLength,
-                checked(stringOffset - EntryHeaderLength),
-                stringOffset,
-                stringLength,
-                footerOffset,
-                new CfgBinParseStatus(true, false, true, footerValid, false, false),
-                [],
-                paddingRegions,
-                unknownRegions,
-                issues,
-                textEncoding,
-                encodingId,
-                CfgBinHashVariant.Unknown,
-                new CfgBinStringLayout(
-                    stringOffset,
-                    stringLength,
-                    declaredStringCount,
-                    0,
-                    0,
-                    AllowsSharedSuffixes: true),
-                null,
-                null);
-        }
-
-        var rawEntries = entryCandidate.Entries;
-        var entries = ConvertEntries(rawEntries, paddingRegions);
-        if (entryCandidate.RawEnd < stringOffset)
-        {
-            paddingRegions.Add(new CfgBinPaddingRegion(
-                "entry-region",
-                entryCandidate.RawEnd,
-                originalBytes.AsMemory(entryCandidate.RawEnd, stringOffset - entryCandidate.RawEnd)));
-        }
+        var valueStringsValid = ValidateStringBlob(
+            originalBytes,
+            stringOffset,
+            stringLength,
+            declaredStringCount,
+            12,
+            "value string",
+            issues);
 
         var checksumOffsetLong = Align16(stringEndLong);
         if (checksumOffsetLong < 0 || checksumOffsetLong > footerOffset)
@@ -297,8 +280,8 @@ public sealed class Level5CfgBinaryCodec
                 stringOffset,
                 stringLength,
                 footerOffset,
-                new CfgBinParseStatus(true, true, true, footerValid, false, true),
-                entries,
+                new CfgBinParseStatus(true, false, valueStringsValid, footerValid, false, false),
+                [],
                 paddingRegions,
                 unknownRegions,
                 issues,
@@ -346,8 +329,8 @@ public sealed class Level5CfgBinaryCodec
                 stringOffset,
                 stringLength,
                 footerOffset,
-                new CfgBinParseStatus(true, true, true, footerValid, false, true),
-                entries,
+                new CfgBinParseStatus(true, false, valueStringsValid, footerValid, false, false),
+                [],
                 paddingRegions,
                 unknownRegions,
                 issues,
@@ -363,6 +346,78 @@ public sealed class Level5CfgBinaryCodec
                     AllowsSharedSuffixes: true),
                 null,
                 null);
+        }
+
+        var intLayoutValid = TryParseEntryLayout(
+            originalBytes,
+            declaredEntryCount,
+            sizeof(int),
+            stringOffset,
+            out var intCandidate);
+        var longLayoutValid = TryParseEntryLayout(
+            originalBytes,
+            declaredEntryCount,
+            sizeof(long),
+            stringOffset,
+            out var longCandidate);
+        if (!intLayoutValid && !longLayoutValid)
+        {
+            issues.Add(new CfgBinStructuralIssue(
+                IssuePrefix + "-STRUCT-001",
+                EntryHeaderLength,
+                "complete 4-byte or 8-byte value entries ending within 15 bytes of the string data",
+                $"{declaredEntryCount} declared entries before string offset 0x{stringOffset:X8}",
+                "Restore the entry count, packed type bytes, values, and alignment before the string data."));
+            return CreateEntrySelectionFailure(
+                originalBytes,
+                stringOffset,
+                stringLength,
+                footerOffset,
+                valueStringsValid,
+                footerValid,
+                checksumLayout,
+                textEncoding,
+                encodingId,
+                paddingRegions,
+                unknownRegions,
+                issues);
+        }
+
+        var entryCandidate = SelectEntryLayout(
+            originalBytes,
+            intLayoutValid ? intCandidate : null,
+            longLayoutValid ? longCandidate : null,
+            checksumLayout,
+            stringOffset,
+            stringLength,
+            textEncoding,
+            valueStringsValid,
+            issues);
+        if (entryCandidate is null)
+        {
+            return CreateEntrySelectionFailure(
+                originalBytes,
+                stringOffset,
+                stringLength,
+                footerOffset,
+                valueStringsValid,
+                footerValid,
+                checksumLayout,
+                textEncoding,
+                encodingId,
+                paddingRegions,
+                unknownRegions,
+                issues);
+        }
+
+        var rawEntries = entryCandidate.Entries;
+        var entries = ConvertEntries(rawEntries, paddingRegions, unknownRegions);
+        if (entryCandidate.RawEnd < stringOffset)
+        {
+            paddingRegions.Add(new CfgBinPaddingRegion(
+                "entry-region",
+                entryCandidate.RawEnd,
+                originalBytes.AsMemory(entryCandidate.RawEnd, stringOffset - entryCandidate.RawEnd)));
         }
 
         if (checksumLayout.RecordEnd < checksumLayout.NameStart)
@@ -390,14 +445,27 @@ public sealed class Level5CfgBinaryCodec
             footerOffset + 10,
             originalBytes.AsMemory(footerOffset + 10, FooterLength - 10)));
 
-        var (hashVariant, checksumValid) = ValidateChecksums(
+        var checksumNamesValid = ValidateStringBlob(
             originalBytes,
-            checksumLayout,
-            textEncoding,
+            checksumLayout.NameStart,
+            checksumLayout.NameLength,
+            checked((uint)checksumLayout.RecordCount),
+            checksumLayout.Offset + 4,
+            "checksum name",
             issues);
-        if (checksumValid)
+        var hashVariant = CfgBinHashVariant.Unknown;
+        if (checksumNamesValid)
         {
-            _ = ValidateEntryChecksums(originalBytes, rawEntries, checksumLayout, issues);
+            bool checksumValid;
+            (hashVariant, checksumValid) = ValidateChecksums(
+                originalBytes,
+                checksumLayout,
+                textEncoding,
+                issues);
+            if (checksumValid)
+            {
+                _ = ValidateEntryChecksums(originalBytes, rawEntries, checksumLayout, issues);
+            }
         }
 
         var stringLayout = new CfgBinStringLayout(
@@ -427,7 +495,7 @@ public sealed class Level5CfgBinaryCodec
         var parseStatus = new CfgBinParseStatus(
             HasValidHeader: true,
             HasValidEntryRegion: true,
-            HasValidStringTable: true,
+            HasValidStringTable: valueStringsValid && checksumNamesValid,
             HasValidFooterRange: footerValid,
             HasValidLayout: layoutValid,
             EntriesParsed: true);
@@ -453,18 +521,286 @@ public sealed class Level5CfgBinaryCodec
             boundaries);
     }
 
-    private static bool TrySelectEntryLayout(
+    private static EntryCandidate? SelectEntryLayout(
         byte[] bytes,
-        uint entryCount,
+        EntryCandidate? intCandidate,
+        EntryCandidate? longCandidate,
+        ChecksumLayout checksumLayout,
         int stringOffset,
-        out EntryCandidate candidate)
+        int stringLength,
+        CfgBinTextEncoding encoding,
+        bool valueStringsValid,
+        List<CfgBinStructuralIssue> issues)
     {
-        if (TryParseEntryLayout(bytes, entryCount, sizeof(int), stringOffset, out candidate))
+        if (intCandidate is null)
         {
-            return true;
+            return longCandidate;
         }
 
-        return TryParseEntryLayout(bytes, entryCount, sizeof(long), stringOffset, out candidate);
+        if (longCandidate is null || AreLayoutsEquivalent(intCandidate, longCandidate))
+        {
+            return intCandidate;
+        }
+
+        var checksumHashes = new HashSet<uint>();
+        for (var index = 0; index < checksumLayout.RecordCount; index++)
+        {
+            var recordOffset = checksumLayout.Offset + ChecksumHeaderLength + (index * 8);
+            checksumHashes.Add(BinaryPrimitives.ReadUInt32LittleEndian(
+                bytes.AsSpan(recordOffset, 4)));
+        }
+
+        var intValidReferences = CountValidStringReferences(
+            bytes,
+            intCandidate.Entries,
+            stringOffset,
+            stringLength,
+            encoding,
+            valueStringsValid);
+        var longValidReferences = CountValidStringReferences(
+            bytes,
+            longCandidate.Entries,
+            stringOffset,
+            stringLength,
+            encoding,
+            valueStringsValid);
+        if (intValidReferences != longValidReferences)
+        {
+            return intValidReferences > longValidReferences ? intCandidate : longCandidate;
+        }
+
+        var intChecksumMatches = CountChecksumMatches(intCandidate.Entries, checksumHashes);
+        var longChecksumMatches = CountChecksumMatches(longCandidate.Entries, checksumHashes);
+        if (intChecksumMatches != longChecksumMatches)
+        {
+            return intChecksumMatches > longChecksumMatches ? intCandidate : longCandidate;
+        }
+
+        issues.Add(new CfgBinStructuralIssue(
+            IssuePrefix + "-ENTRY-LAYOUT-AMBIGUOUS",
+            EntryHeaderLength,
+            "a unique 4-byte or 8-byte entry layout supported by string references and checksum names",
+            "both entry value widths produce complete candidate layouts with equal evidence",
+            "Use a non-ambiguous entry layout or a dedicated schema that identifies the value width."));
+        return null;
+    }
+
+    private static bool AreLayoutsEquivalent(EntryCandidate left, EntryCandidate right)
+    {
+        if (left.Entries.Length != right.Entries.Length)
+        {
+            return false;
+        }
+
+        for (var index = 0; index < left.Entries.Length; index++)
+        {
+            var leftEntry = left.Entries[index];
+            var rightEntry = right.Entries[index];
+            if (leftEntry.RecordOffset != rightEntry.RecordOffset ||
+                leftEntry.RecordLength != rightEntry.RecordLength ||
+                leftEntry.NameHash != rightEntry.NameHash ||
+                !leftEntry.DescriptorBytes.AsSpan().SequenceEqual(rightEntry.DescriptorBytes) ||
+                !leftEntry.Types.AsSpan().SequenceEqual(rightEntry.Types) ||
+                !leftEntry.Values.AsSpan().SequenceEqual(rightEntry.Values))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static int CountValidStringReferences(
+        byte[] bytes,
+        IReadOnlyList<RawEntry> entries,
+        int stringOffset,
+        int stringLength,
+        CfgBinTextEncoding encoding,
+        bool valueStringsValid)
+    {
+        if (!valueStringsValid)
+        {
+            return 0;
+        }
+
+        var valid = 0;
+        foreach (var entry in entries)
+        {
+            for (var parameterIndex = 0; parameterIndex < entry.Types.Length; parameterIndex++)
+            {
+                if (entry.Types[parameterIndex] != 0)
+                {
+                    continue;
+                }
+
+                var value = entry.Values[parameterIndex];
+                if (value == -1)
+                {
+                    valid++;
+                    continue;
+                }
+
+                if (value < 0 || value >= stringLength)
+                {
+                    continue;
+                }
+
+                var referenceOffset = checked(stringOffset + (int)value);
+                if (bytes.AsSpan(referenceOffset, stringLength - (int)value).IndexOf((byte)0) < 0)
+                {
+                    continue;
+                }
+
+                if (value > 0 &&
+                    bytes[referenceOffset - 1] != 0 &&
+                    !IsCharacterBoundary(bytes, stringOffset, referenceOffset, encoding))
+                {
+                    continue;
+                }
+
+                valid++;
+            }
+        }
+
+        return valid;
+    }
+
+    private static int CountChecksumMatches(
+        IReadOnlyList<RawEntry> entries,
+        IReadOnlySet<uint> checksumHashes)
+    {
+        var matches = 0;
+        foreach (var entry in entries)
+        {
+            if (checksumHashes.Contains(entry.NameHash))
+            {
+                matches++;
+            }
+        }
+
+        return matches;
+    }
+
+    private static bool ValidateStringBlob(
+        byte[] bytes,
+        int offset,
+        int length,
+        uint declaredCount,
+        int countFieldOffset,
+        string kind,
+        List<CfgBinStructuralIssue> issues)
+    {
+        if (length == 0)
+        {
+            if (declaredCount == 0)
+            {
+                return true;
+            }
+
+            issues.Add(new CfgBinStructuralIssue(
+                IssuePrefix + "-STRING-002",
+                countFieldOffset,
+                $"declared string count 0 matching an empty {kind} blob",
+                $"declared string count {declaredCount}",
+                $"Restore the {kind} data or its declared string count."));
+            return false;
+        }
+
+        var segmentStart = offset;
+        var terminatorCount = 0u;
+        for (var index = offset; index < offset + length; index++)
+        {
+            if (bytes[index] != 0)
+            {
+                continue;
+            }
+
+            terminatorCount++;
+            segmentStart = index + 1;
+        }
+
+        if (segmentStart != offset + length)
+        {
+            issues.Add(new CfgBinStructuralIssue(
+                IssuePrefix + "-STRING-002",
+                segmentStart,
+                $"every stored {kind} value terminated by a NUL byte inside the blob",
+                $"unterminated {kind} bytes begin at offset 0x{segmentStart:X8}",
+                $"Restore the final {kind} terminator or remove the unreferenced trailing bytes."));
+            return false;
+        }
+
+        if (terminatorCount != declaredCount)
+        {
+            issues.Add(new CfgBinStructuralIssue(
+                IssuePrefix + "-STRING-002",
+                countFieldOffset,
+                $"declared string count {terminatorCount} matching the {kind} blob",
+                $"declared string count {declaredCount}",
+                $"Restore the {kind} blob or its declared string count."));
+            return false;
+        }
+
+        return true;
+    }
+
+    private static CfgBinDocument CreateEntrySelectionFailure(
+        byte[] originalBytes,
+        int stringOffset,
+        int stringLength,
+        int footerOffset,
+        bool valueStringsValid,
+        bool footerValid,
+        ChecksumLayout checksumLayout,
+        CfgBinTextEncoding textEncoding,
+        short encodingId,
+        IReadOnlyList<CfgBinPaddingRegion> paddingRegions,
+        IReadOnlyList<CfgBinUnknownRegion> unknownRegions,
+        IReadOnlyList<CfgBinStructuralIssue> issues)
+    {
+        var stringLayout = new CfgBinStringLayout(
+            stringOffset,
+            stringLength,
+            BinaryPrimitives.ReadUInt32LittleEndian(originalBytes.AsSpan(12, 4)),
+            checksumLayout.NameStart,
+            checksumLayout.NameLength,
+            AllowsSharedSuffixes: true);
+        var checksumMetadata = new CfgBinChecksumMetadata(
+            checksumLayout.Offset,
+            checksumLayout.Length,
+            checksumLayout.RecordCount,
+            checksumLayout.NameStart,
+            checksumLayout.NameLength);
+        var boundaries = new CfgBinAlignmentBoundary[]
+        {
+            new("entry region start", EntryHeaderLength),
+            new("entry region end", stringOffset),
+            new("string table start", stringOffset),
+            new("checksum section start", checksumLayout.Offset),
+            new("checksum name table start", checksumLayout.NameStart),
+            new("footer start", footerOffset),
+            new("file length", originalBytes.Length),
+        };
+        return CreateDocument(
+            originalBytes,
+            0,
+            EntryHeaderLength,
+            EntryHeaderLength,
+            checked(stringOffset - EntryHeaderLength),
+            stringOffset,
+            stringLength,
+            footerOffset,
+            new CfgBinParseStatus(true, false, valueStringsValid, footerValid, false, false),
+            [],
+            paddingRegions,
+            unknownRegions,
+            issues,
+            textEncoding,
+            encodingId,
+            CfgBinHashVariant.Unknown,
+            stringLayout,
+            checksumMetadata,
+            boundaries);
     }
 
     private static bool TryParseEntryLayout(
@@ -549,7 +885,8 @@ public sealed class Level5CfgBinaryCodec
 
     private static List<CfgBinEntry> ConvertEntries(
         IReadOnlyList<RawEntry> rawEntries,
-        List<CfgBinPaddingRegion> paddingRegions)
+        List<CfgBinPaddingRegion> paddingRegions,
+        List<CfgBinUnknownRegion> unknownRegions)
     {
         var entries = new List<CfgBinEntry>(rawEntries.Count);
         for (var index = 0; index < rawEntries.Count; index++)
@@ -588,16 +925,20 @@ public sealed class Level5CfgBinaryCodec
                 raw.DescriptorBytes,
                 childIndexes: [],
                 stringOffsets,
-                unknownBytes: [],
+                raw.DescriptorPadding,
                 stringReferences,
                 descriptorOffset: raw.DescriptorOffset,
                 childIndexesOffset: raw.DescriptorOffset + raw.DescriptorBytes.Length,
                 stringReferenceOffset: firstReferenceOffset,
-                unknownBytesOffset: raw.RecordOffset + raw.RecordLength));
+                unknownBytesOffset: raw.DescriptorPaddingOffset));
             if (raw.DescriptorPadding.Length > 0)
             {
                 paddingRegions.Add(new CfgBinPaddingRegion(
                     "entry-descriptor",
+                    raw.DescriptorPaddingOffset,
+                    raw.DescriptorPadding));
+                unknownRegions.Add(new CfgBinUnknownRegion(
+                    "entry-descriptor-alignment",
                     raw.DescriptorPaddingOffset,
                     raw.DescriptorPadding));
             }

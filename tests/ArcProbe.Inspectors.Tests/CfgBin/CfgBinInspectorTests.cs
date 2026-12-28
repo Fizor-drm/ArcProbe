@@ -229,7 +229,7 @@ public sealed class CfgBinInspectorTests
     }
 
     [Fact]
-    public async Task InspectAsyncReportsOnlyRootStructuralErrorForInvalidEntryRange()
+    public async Task InspectAsyncRejectsEntryRangeThatBreaksTheSyntheticContract()
     {
         var stringOffset = 0u;
         var bytes = CreateBaseBuilder(ref stringOffset).Build();
@@ -245,11 +245,23 @@ public sealed class CfgBinInspectorTests
         var diagnostics = await InspectAsync(bytes);
 
         var diagnostic = Assert.Single(diagnostics);
+        Assert.Equal("L5-CFG-LEVEL5-UNSUPPORTED-T2B", diagnostic.Code);
+    }
+
+    [Fact]
+    public async Task InspectAsyncKeepsSyntheticT2bForInvalidEntriesUnderACompleteHeaderContract()
+    {
+        var stringOffset = 0u;
+        var bytes = CreateBaseBuilder(ref stringOffset).Build();
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(8, 4), uint.MaxValue);
+
+        var diagnostic = Assert.Single(await InspectAsync(bytes));
+
         Assert.Equal("L5-T2B-STRUCT-001", diagnostic.Code);
     }
 
     [Fact]
-    public async Task InspectAsyncStopsDependentLintersWhenStringTableRangeIsInvalid()
+    public async Task InspectAsyncRejectsStringRangeThatBreaksTheSyntheticContract()
     {
         var stringOffset = 0u;
         var bytes = CreateBaseBuilder(ref stringOffset).Build();
@@ -266,12 +278,12 @@ public sealed class CfgBinInspectorTests
         var diagnostics = await InspectAsync(bytes);
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal("L5-T2B-STRUCT-001", diagnostic.Code);
-        Assert.Equal(VirtualPath + "#0x00000014", diagnostic.Location);
+        Assert.Equal("L5-CFG-LEVEL5-UNSUPPORTED-T2B", diagnostic.Code);
+        Assert.Equal(VirtualPath + "#0x00000000", diagnostic.Location);
     }
 
     [Fact]
-    public async Task InspectAsyncReturnsOnlyRootStructuralErrorForOneByteInput()
+    public async Task InspectAsyncRejectsOneByteInputAsUnsupported()
     {
         byte[] bytes = [0x54];
 
@@ -285,7 +297,7 @@ public sealed class CfgBinInspectorTests
         var diagnostics = await InspectAsync(bytes);
 
         var diagnostic = Assert.Single(diagnostics);
-        Assert.Equal("L5-T2B-STRUCT-001", diagnostic.Code);
+        Assert.Equal("L5-CFG-LEVEL5-UNSUPPORTED-HEADER", diagnostic.Code);
         Assert.Equal(VirtualPath + "#0x00000000", diagnostic.Location);
     }
 
