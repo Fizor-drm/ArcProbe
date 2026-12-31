@@ -18,6 +18,11 @@
 - CIA、鍵、実ゲーム文字列、証明書、チケット、TMD、ペイロード断片はリポジトリへ追加しない。
 - 指定された CIA はローカル opt-in 検証だけに使う。
 - CIA 全体、NCCH 全体、RomFS 全体を単一 byte[] に読み込まない。
+- CIA header は LE、TMD signature/content records は BE とし、ContentIndex bitmap は MSB-first で解釈する。
+- NCCH media unit は 0x200L << Flags[6] とし、Flags[6] の範囲を検証してから checked shift を行う。
+- ExeFS の実コード entry は .code とし、CompressExefsCode が on の場合は BLZ 展開後の code.bin alias を返す。
+- RomFS は IVFC Level 3 physical offset と UTF-16LE metadata rules を検証する。
+- nested ARC0/XPCK は IArchiveByteSource の bounded slice から開き、temporary extraction と全量 byte[] 化を行わない。
 - 既存の IArchiveDirectory、IReadOnlyVfs、CfgBinDocument、DiagnosticResult、CLI exit code、MCP tool 名を変更しない。
 - 暗号化 NCCH は復号せず、L5-CIA-NCCH-ENCRYPTED-001 を返す。
 - すべての offset/size 計算は long と checked arithmetic で行う。
@@ -30,120 +35,134 @@
 | Responsibility | Files |
 | --- | --- |
 | CIA header/content catalog | Create src/ArcProbe.Vfs/Archives/CiaVfsReader.cs, src/ArcProbe.Vfs/Archives/CiaContentCatalog.cs |
-| CIA diagnostics and bounded source | Create src/ArcProbe.Vfs/Archives/CiaFormatException.cs, src/ArcProbe.Vfs/Archives/BoundedRandomAccessStream.cs |
-| NCCH layout and encryption state | Create src/ArcProbe.Vfs/Archives/NcchVfsReader.cs, src/ArcProbe.Vfs/Archives/NcchLayout.cs |
+| random-access source | Create src/ArcProbe.Vfs/Archives/IArchiveByteSource.cs, src/ArcProbe.Vfs/Archives/FileRandomAccessSource.cs, src/ArcProbe.Vfs/Archives/BoundedRandomAccessStream.cs |
+| CIA diagnostics | Create src/ArcProbe.Vfs/Archives/CiaFormatException.cs |
+| NCCH, ExHeader, BLZ | Create src/ArcProbe.Vfs/Archives/NcchVfsReader.cs, src/ArcProbe.Vfs/Archives/NcchLayout.cs, src/ArcProbe.Vfs/Archives/BlzCompression.cs |
 | ExeFS | Create src/ArcProbe.Vfs/Archives/ExeFsDirectory.cs |
-| RomFS | Create src/ArcProbe.Vfs/Archives/RomFsDirectory.cs |
-| Input routing | Modify src/ArcProbe.Vfs/Archives/ArchiveDirectoryFactory.cs, src/ArcProbe.Vfs/Archives/ArchiveFileVfs.cs |
-| Application and CLI target resolution | Modify src/ArcProbe.Application/UseCases/LintWorkspaceUseCase.cs, src/ArcProbe.Application/UseCases/StaticCodeImageResolver.cs, src/ArcProbe.Cli/Commands/CommandFactory.cs |
-| Diagnostics and tests | Create tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs and focused CIA/NCCH/ExeFS/RomFS tests |
-| Application regression tests | Modify tests/ArcProbe.Application.Tests/UseCases/LintWorkspaceUseCaseTests.cs and AnalyzeStaticFunctionUseCaseTests.cs |
+| RomFS IVFC | Create src/ArcProbe.Vfs/Archives/RomFsDirectory.cs |
+| nested ARC0/XPCK sources | Modify src/ArcProbe.Vfs/Archives/ArchiveDirectoryFactory.cs, Arc0VfsReader.cs, XpckVfsReader.cs, Level5Arc0Directory.cs, Level5XpckDirectory.cs |
+| Application nested walk | Create src/ArcProbe.Application/UseCases/NestedContainerWalker.cs and tests |
+| Application and CLI target resolution | Modify src/ArcProbe.Application/UseCases/LintWorkspaceUseCase.cs, StaticCodeImageResolver.cs, src/ArcProbe.Cli/Commands/CommandFactory.cs |
+| CIA fixture and VFS tests | Create tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs and focused CIA/NCCH/BLZ/ExeFS/RomFS/source tests |
+| Application and CLI tests | Create tests/ArcProbe.Application.Tests/UseCases/CiaLintWorkspaceUseCaseTests.cs, modify tests/ArcProbe.Cli.Tests/CliContractTests.cs |
+| Integration tests | Create tests/ArcProbe.Integrations.Tests/CiaInputIntegrationTests.cs |
 | Local verification | Create build/verify-real-cia.ps1 and update README.md with local-only usage |
 
 Every task below includes the exact files and contracts needed by the next task.
 
 ---
 
-## Task 1: Add CIA structural reader and non-copyrighted fixture builder
+## Task 1: Add CIA structural reader and random-access source
 
 **Files:**
+- Create src/ArcProbe.Vfs/Archives/IArchiveByteSource.cs
+- Create src/ArcProbe.Vfs/Archives/FileRandomAccessSource.cs
+- Create src/ArcProbe.Vfs/Archives/BoundedRandomAccessStream.cs
 - Create src/ArcProbe.Vfs/Archives/CiaVfsReader.cs
 - Create src/ArcProbe.Vfs/Archives/CiaContentCatalog.cs
 - Create src/ArcProbe.Vfs/Archives/CiaFormatException.cs
-- Create src/ArcProbe.Vfs/Archives/BoundedRandomAccessStream.cs
 - Create tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs
 - Create tests/ArcProbe.Vfs.Tests/Archives/CiaVfsReaderTests.cs
+- Create tests/ArcProbe.Vfs.Tests/Archives/RandomAccessSourceTests.cs
 
 **Interfaces:**
+- public interface IArchiveByteSource : IAsyncDisposable
+- IArchiveByteSource exposes long Length, ValueTask<int> ReadAtAsync(long offset, Memory<byte> destination, CancellationToken cancellationToken), and Stream OpenSlice(long offset, long length)
 - public sealed class CiaVfsReader : IArchiveDirectory
 - public static Task<CiaVfsReader> OpenAsync(string ciaPath, CancellationToken cancellationToken)
 - public IReadOnlyList<string> VirtualPaths { get; }
 - public Task<Stream> OpenReadAsync(string virtualPath, CancellationToken cancellationToken)
-- internal enum NcchEncryptionState { Decrypted, Encrypted, Unknown }
-- internal enum NcchKind { Executable, Data, Update, Unknown }
-- internal sealed record CiaContentRecord(int ContentIndex, uint ContentId, long Offset, long Length, NcchKind Kind, NcchEncryptionState EncryptionState)
+- internal enum TmdEncryptionState { Encrypted, Unencrypted, Unknown }
+- internal sealed record CiaContentRecord(int ContentIndex, uint ContentId, ushort TmdContentType, long TmdContentSize, long Offset, long Length)
 - internal static bool CiaVfsReader.CanOpen(ReadOnlySpan<byte> header, long fileLength)
-- CiaFormatException exposes DiagnosticCode, Location, Expected, and Actual and maps to L5-CIA-* diagnostics.
-- BoundedRandomAccessStream accepts a file path, absolute offset, bounded length, and FileShare.ReadWrite.
+- CiaFormatException exposes DiagnosticCode, Location, Expected, and Actual.
 
-- [ ] Step 1: Write failing tests
+- [ ] Step 1: Restore and write failing tests
 
-Create a deterministic fixture builder that emits only numeric content IDs and generated payload bytes. Add tests for valid CIA headers, 64-byte section alignment, two non-overlapping content records, TMD/content-index agreement, truncated headers, section size overflow, content ranges outside the file, duplicate content IDs, missing index records, bounded stream isolation, and cancellation.
+Run dotnet restore ArcProbe.sln once before the focused test command. Create a deterministic fixture builder with numeric content IDs and generated payload bytes. Cover CIA HeaderSize 0x2020, Type 0, 64-byte alignment, TMD big-endian signature variants, optional 0x700 certificate suffix, ContentIndex MSB-first bitmap, two non-overlapping content records, duplicate IDs, missing bitmap records, truncated headers, overflow, and bounded nested slices.
 
 Run:
 
-    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter CiaVfsReaderTests
+    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter "CiaVfsReaderTests|RandomAccessSourceTests"
 
-Expected result is a compile failure because the CIA reader and fixture builder do not exist.
+Expected result is a compile failure because the new source and CIA reader do not exist.
 
-- [ ] Step 2: Implement the bounded source
+- [ ] Step 2: Implement independent random-access sources
 
-Implement BoundedRandomAccessStream as a non-writable, seekable stream over RandomAccess.ReadAsync or an equivalent FileStream slice. Reject negative offsets, lengths larger than the source file, writes, and seeks outside the range. Use FileShare.ReadWrite and dispose handles when the bounded stream is disposed.
+Implement FileRandomAccessSource with SafeFileHandle and RandomAccess.ReadAsync. Each stream keeps an independent local position. BoundedRandomAccessStream rejects negative offsets, writes, and seeks outside its range. OpenSlice creates an O(1) nested source using parent base offset and length. Do not use shared FileStream.Position.
 
-- [ ] Step 3: Implement CIA header and catalog parsing
+- [ ] Step 3: Implement CIA and TMD parsing
 
-CiaVfsReader.OpenAsync reads only the fixed header, aligned metadata tables, and content headers needed for catalog construction. Use BinaryPrimitives and checked long calculations. Reject malformed structures with L5-CIA-HEADER-001, L5-CIA-BOUNDARY-001, or L5-CIA-CONTENT-001. Store metadata and content records in immutable arrays. Do not expose certificate, ticket, or TMD bytes through a host path.
+Read at least 0x2020 bytes for plausibility. Parse CIA little-endian header fields and align certificate, ticket, TMD, meta, and content starts to 64 bytes. Parse TMD signature type and signature length 0x140 for 0x00010004, 0x240 for 0x00010003, or 0x80 for 0x00010005. Parse TMD header and 0x30-byte ContentChunkRecord fields as big-endian. Require TMD size >= signature length + 0x9C4 + ContentCount * 0x30. Accept a TMD whose chunk array is followed by an optional 0x700-byte certificate chain. Interpret the 0x2000-byte ContentIndex bitmap MSB-first. Store TMD encryption metadata in CiaContentRecord and leave NCCH classification to Task 2.
+
+Reject malformed structures with L5-CIA-HEADER-001, L5-CIA-BOUNDARY-001, or L5-CIA-CONTENT-001. Store catalog records in immutable arrays. Do not expose certificate, ticket, or TMD bytes through a host path.
 
 - [ ] Step 4: Run focused tests
 
-Run the filter from Step 1. Expected result is that all CIA structural tests pass.
+Run the filter from Step 1. Expected result is that all CIA and source tests pass.
 
 - [ ] Step 5: Commit
 
-    git add src/ArcProbe.Vfs/Archives tests/ArcProbe.Vfs.Tests/Archives/Cia*
+    git add src/ArcProbe.Vfs/Archives/IArchiveByteSource.cs src/ArcProbe.Vfs/Archives/FileRandomAccessSource.cs src/ArcProbe.Vfs/Archives/BoundedRandomAccessStream.cs src/ArcProbe.Vfs/Archives/CiaVfsReader.cs src/ArcProbe.Vfs/Archives/CiaContentCatalog.cs src/ArcProbe.Vfs/Archives/CiaFormatException.cs tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs tests/ArcProbe.Vfs.Tests/Archives/CiaVfsReaderTests.cs tests/ArcProbe.Vfs.Tests/Archives/RandomAccessSourceTests.cs
     git commit -m "feat: add bounded CIA container reader"
 
 - [ ] Step 6: Review
 
-Delegate the task diff to gpt-6.3-astra-fast with Effort Max. The review must verify checked arithmetic, 64-byte alignment, content catalog consistency, bounded stream isolation, and the absence of full-file buffering. Fix findings before Task 2.
+Delegate the task diff to gpt-6.3-astra-fast with Effort Max. The review must verify CIA/TMD endian switching, signature lengths, optional certificate suffix, MSB-first bitmap, 64-byte alignment, checked arithmetic, independent random access, and absence of full-file buffering. Fix findings before Task 2.
 
-## Task 2: Parse NCCH and expose decrypted ExeFS
+
+## Task 2: Parse NCCH, ExHeader, ExeFS .code, and BLZ
 
 **Files:**
 - Create src/ArcProbe.Vfs/Archives/NcchLayout.cs
 - Create src/ArcProbe.Vfs/Archives/NcchVfsReader.cs
+- Create src/ArcProbe.Vfs/Archives/BlzCompression.cs
 - Create src/ArcProbe.Vfs/Archives/ExeFsDirectory.cs
 - Create tests/ArcProbe.Vfs.Tests/Archives/NcchVfsReaderTests.cs
 - Create tests/ArcProbe.Vfs.Tests/Archives/ExeFsDirectoryTests.cs
+- Create tests/ArcProbe.Vfs.Tests/Archives/BlzCompressionTests.cs
 
 **Interfaces:**
-- internal sealed record NcchLayout(long ContentOffset, long ContentLength, long ExeFsOffset, long ExeFsLength, long RomFsOffset, long RomFsLength, NcchKind Kind, NcchEncryptionState EncryptionState)
-- internal static Task<NcchLayout> NcchVfsReader.ReadLayoutAsync(string ciaPath, CiaContentRecord content, CancellationToken cancellationToken)
-- internal static Task<ExeFsDirectory> ExeFsDirectory.OpenAsync(string ciaPath, NcchLayout layout, CancellationToken cancellationToken)
-- ExeFsDirectory exposes IReadOnlyList<string> VirtualPaths and Task<Stream> OpenReadAsync(string path, CancellationToken)
+- internal enum NcchEncryptionState { Decrypted, Encrypted, Unknown }
+- internal enum NcchKind { Executable, Data, Update, Unknown }
+- internal sealed record NcchLayout(long ContentOffset, long ContentLength, long ExeFsOffset, long ExeFsLength, long RomFsOffset, long RomFsLength, NcchKind Kind, NcchEncryptionState EncryptionState, bool CompressExefsCode)
+- internal static Task<NcchLayout> NcchVfsReader.ReadLayoutAsync(IArchiveByteSource ciaSource, CiaContentRecord content, CancellationToken cancellationToken)
+- internal static Task<ExeFsDirectory> ExeFsDirectory.OpenAsync(IArchiveByteSource ciaSource, NcchLayout layout, CancellationToken cancellationToken)
+- ExeFsDirectory exposes raw .code and decoded code.bin aliases through IReadOnlyList<string> VirtualPaths and Task<Stream> OpenReadAsync(string path, CancellationToken)
 
 - [ ] Step 1: Write failing tests
 
-Generate a decrypted NCCH with one ExeFS code.bin entry, an auxiliary entry, an encrypted flag, missing NCCH magic, an ExeFS entry outside the NCCH range, duplicate names, and names containing traversal or NUL bytes. Assert exact bounded code.bin bytes.
+Generate a decrypted executable NCCH with ExHeader SCI CompressExefsCode off and on, an ExeFS .code entry, an auxiliary entry, an encrypted TMD flag with plaintext NCCH, a missing NCCH magic, Flags[6] media-unit variants, an out-of-range ExeFS entry, duplicate names, and a name of exactly .code. Add BLZ literals, backward references, invalid footer, invalid distance, output-limit, and truncation tests.
 
 Run:
 
-    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter "NcchVfsReaderTests|ExeFsDirectoryTests"
+    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter "NcchVfsReaderTests|ExeFsDirectoryTests|BlzCompressionTests"
 
-Expected result is a compile failure because NCCH and ExeFS readers do not exist.
+Expected result is a compile failure because NCCH, ExeFS, and BLZ readers do not exist.
 
-- [ ] Step 2: Implement NCCH layout validation
+- [ ] Step 2: Implement NCCH layout and encryption evidence
 
-Read the NCCH header through a bounded source. Validate magic, section offsets, section sizes, overlap, and content end using checked long arithmetic. Inspect encryption flags and return Encrypted without attempting cryptography. Throw CiaFormatException with L5-CIA-NCCH-BOUNDARY-001 for bounds, L5-CIA-NCCH-ENCRYPTED-001 for encrypted content, or L5-CIA-NCCH-UNSUPPORTED-001 for unsupported NCCH.
+Read NCCH through an IArchiveByteSource slice. Validate NCCH magic, ExHeader range, mediaUnit = 0x200L << Flags[6], section offsets, section sizes, overlap, and content end using checked long arithmetic. If magic is absent, use TMD ContentType bit 0 to distinguish encrypted from unsupported. If magic is present and Flags[7] NoCrypto bit 2 is clear, return L5-CIA-NCCH-ENCRYPTED-001. Record a TMD/NoCrypto mismatch as L5-CIA-CONTENT-002 warning when header evidence is otherwise readable. Never invoke decryption.
 
-- [ ] Step 3: Implement ExeFS directory parsing
+- [ ] Step 3: Implement ExeFS and BLZ
 
-Parse the fixed ExeFS entry table. Normalize names to ASCII-compatible entry names, reject traversal and duplicate names, and create bounded streams for each entry. Expose code.bin only when it is an actual ExeFS entry.
+Parse the fixed ExeFS table with data offsets relative to ExeFS + 0x200. Accept .code as the physical entry name and preserve it as a raw path. Read ExHeader SCI +0x0D bit 0. When CompressExefsCode is on, apply BLZ backward LZ77 on demand and return the expanded bytes through the code.bin alias. Reject exact path segments . and .. while accepting the leading-dot .code name. Enforce BLZ footer, backward distance, output-size, and output-limit checks.
 
 - [ ] Step 4: Run focused tests
 
-Run the filter from Step 1 and verify all NCCH and ExeFS tests pass.
+Run the filter from Step 1 and verify NCCH, ExeFS, and BLZ tests pass.
 
 - [ ] Step 5: Commit
 
-    git add src/ArcProbe.Vfs/Archives/Ncch* src/ArcProbe.Vfs/Archives/ExeFs* tests/ArcProbe.Vfs.Tests/Archives/Ncch* tests/ArcProbe.Vfs.Tests/Archives/ExeFs*
-    git commit -m "feat: expose decrypted NCCH ExeFS"
+    git add src/ArcProbe.Vfs/Archives/NcchLayout.cs src/ArcProbe.Vfs/Archives/NcchVfsReader.cs src/ArcProbe.Vfs/Archives/BlzCompression.cs src/ArcProbe.Vfs/Archives/ExeFsDirectory.cs tests/ArcProbe.Vfs.Tests/Archives/NcchVfsReaderTests.cs tests/ArcProbe.Vfs.Tests/Archives/ExeFsDirectoryTests.cs tests/ArcProbe.Vfs.Tests/Archives/BlzCompressionTests.cs
+    git commit -m "feat: expose decrypted NCCH code and BLZ"
 
 - [ ] Step 6: Review
 
-The review delegate checks encryption-state handling, NCCH section bounds, ExeFS name normalization, duplicate detection, and bounded entry streams.
+The review delegate checks media-unit shifts, TMD/NCCH encryption precedence, ExHeader offset, .code normalization, BLZ bounds, and expanded code.bin behavior.
 
-## Task 3: Expose RomFS and nested ArcProbe assets
+
+## Task 3: Parse RomFS IVFC and expose direct RomFS assets
 
 **Files:**
 - Create src/ArcProbe.Vfs/Archives/RomFsDirectory.cs
@@ -151,18 +170,26 @@ The review delegate checks encryption-state handling, NCCH section bounds, ExeFS
 - Modify tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs
 
 **Interfaces:**
-- internal static Task<RomFsDirectory> RomFsDirectory.OpenAsync(string ciaPath, NcchLayout layout, CancellationToken cancellationToken)
+- internal static Task<RomFsDirectory> RomFsDirectory.OpenAsync(IArchiveByteSource ciaSource, NcchLayout layout, CancellationToken cancellationToken)
 - RomFsDirectory exposes IReadOnlyList<string> VirtualPaths and Task<Stream> OpenReadAsync(string path, CancellationToken)
 - RomFS paths are rooted under romfs/ inside the CIA VFS.
 - RomFsDirectory returns only bounded, read-only streams.
 
 - [ ] Step 1: Write failing tests
 
-Generate a RomFS with romfs/data/test.cfg.bin, romfs/data/yw2_a.fa, romfs/data/test.xa, nested directories, shared names, and an empty directory. Add malformed name offsets, directory cycles, file ranges outside RomFS, and traversal bytes. Assert deterministic sorted paths and exact bounded bytes for valid files. Assert L5-CIA-ROMFS-001 for malformed tree metadata.
+Generate an IVFC RomFS with data/yw2_a.fa, data/test.cfg.bin, data/test.xa, nested directories, shared names, and an empty directory. Add malformed Level 3 logical/physical offset, odd UTF-16LE name length, invalid surrogate, embedded NUL, directory cycle, file range outside RomFS, and traversal cases. Assert deterministic sorted paths and exact bounded bytes.
 
-- [ ] Step 2: Implement metadata and tree validation
+Run:
 
-Read only RomFS header and metadata regions first. Validate metadata offsets, name lengths, sibling/child links, parent links, cycles, maximum depth, and file ranges. Use an iterative tree walk with a visited set, checked arithmetic, and cancellation. Reject empty, rooted, backslash, dot, and dot-dot path components.
+    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter RomFsDirectoryTests
+
+Expected result is a compile failure because the IVFC reader does not exist.
+
+- [ ] Step 2: Implement IVFC Level 3 metadata validation
+
+Read IVFC header, master hash size, level descriptors, and metadata regions through source slices. Compute Level 3 physical offset as AlignUp(0x60 + MasterHashSize, 1L << Level3BlockSizeLog2). Do not use the Level 3 logical offset as a physical seek. Validate table offsets relative to Level 3, file data relative to Level3PhysicalOffset + FileDataOffset, and all parent/child/sibling links with an iterative visited set.
+
+Decode directory and file names as UTF-16LE with byte-length and four-byte padding rules. Reject odd lengths, invalid surrogates, embedded NUL, slash, backslash, cycles, duplicate normalized paths, and out-of-range file data with L5-CIA-ROMFS-001.
 
 - [ ] Step 3: Implement file streams and path publication
 
@@ -170,105 +197,121 @@ Publish normalized content/<content-id>/romfs/<path> entries through CiaVfsReade
 
 - [ ] Step 4: Run focused tests
 
-    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter RomFsDirectoryTests
-
-Expected result is that all valid tree tests pass and malformed trees fail with L5-CIA-ROMFS-001.
+Run the filter from Step 1. Expected result is that all valid IVFC tree tests pass and malformed trees fail with L5-CIA-ROMFS-001.
 
 - [ ] Step 5: Commit
 
-    git add src/ArcProbe.Vfs/Archives/RomFs* tests/ArcProbe.Vfs.Tests/Archives/RomFs* tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs
+    git add src/ArcProbe.Vfs/Archives/RomFsDirectory.cs tests/ArcProbe.Vfs.Tests/Archives/RomFsDirectoryTests.cs tests/ArcProbe.Vfs.Tests/Archives/CiaFixtureBuilder.cs
     git commit -m "feat: expose decrypted NCCH RomFS"
 
 - [ ] Step 6: Review
 
-The review delegate checks cycle detection, metadata limits, path traversal prevention, bounded payload ranges, and no whole-RomFS buffering.
+The review delegate checks IVFC Level 3 physical offset, UTF-16LE byte lengths, cycle detection, metadata limits, path traversal prevention, bounded payload ranges, and no whole-RomFS buffering.
 
-## Task 4: Route CIA through ArchiveDirectoryFactory and ArchiveFileVfs
+
+## Task 4: Add source-based ARC0/XPCK routing for nested containers
 
 **Files:**
 - Modify src/ArcProbe.Vfs/Archives/ArchiveDirectoryFactory.cs
 - Modify src/ArcProbe.Vfs/Archives/ArchiveFileVfs.cs
+- Modify src/ArcProbe.Vfs/Archives/Arc0VfsReader.cs
+- Modify src/ArcProbe.Vfs/Archives/XpckVfsReader.cs
+- Modify src/ArcProbe.Vfs/Archives/Level5Arc0Directory.cs
+- Modify src/ArcProbe.Vfs/Archives/Level5XpckDirectory.cs
 - Create tests/ArcProbe.Vfs.Tests/Archives/CiaArchiveRoutingTests.cs
+- Create tests/ArcProbe.Vfs.Tests/Archives/NestedArchiveSourceTests.cs
 
 **Interfaces:**
-- Extend ArchiveDirectoryFactory.OpenAsync(string archivePath, CancellationToken) to choose CIA by plausibility evidence.
-- Add ArchiveDirectoryFactory.IsCiaHeader(ReadOnlySpan<byte> prefix, long fileLength).
-- Add ArchiveDirectoryFactory.TryOpenSupportedContainerAsync(string path, CancellationToken) for application target resolution.
+- Add ArchiveDirectoryFactory.OpenAsync(IArchiveByteSource source, string location, CancellationToken).
+- Add ArchiveDirectoryFactory.VerifyXpckContainerAsync(IArchiveByteSource source, string location, CancellationToken).
+- Add ArchiveDirectoryFactory.TryOpenSupportedContainerAsync(string path, CancellationToken).
+- Add source overloads to Arc0VfsReader, XpckVfsReader, Level5Arc0Directory, and Level5XpckDirectory.
+- ArchiveDirectoryFactory.IsCiaHeader(ReadOnlySpan<byte> prefix, long fileLength) reads 0x2020 bytes for CIA plausibility.
 - ArchiveDirectoryFactory.IsRealFormat(IArchiveDirectory) returns true for CIA, ARC0, and XPCK real readers.
 - Existing synthetic ARC0 and XPCK selection remains unchanged.
 
 - [ ] Step 1: Write failing routing tests
 
-Assert that a valid CIA opens through ArchiveDirectoryFactory.OpenAsync, valid ARC0 and XPCK still select their existing readers, malformed .cia returns L5-CIA-HEADER-001, random CFG-like data is not classified as CIA, and ArchiveFileVfs opens content/<id>/romfs/data/test.cfg.bin.
+Assert that a valid CIA opens through ArchiveDirectoryFactory.OpenAsync, a RomFS source slice opens nested ARC0 without extraction, a nested ARC0 member opens XPCK from another source slice, valid ARC0 and XPCK still select their existing readers, malformed .cia returns L5-CIA-HEADER-001, and random CFG-like data is not classified as CIA.
 
-- [ ] Step 2: Implement detection and routing
+- [ ] Step 2: Implement source overloads
 
-Read only the smallest prefix required to establish CIA plausibility. If a path has .cia and plausibility fails, throw the typed CIA error instead of falling through to File.ReadAllBytesAsync and CFG inspection. Preserve all existing ARC0/XPCK branches and synthetic byte-array constructors.
+Replace path-only storage in real ARC0/XPCK readers with IArchiveByteSource storage. Read only bounded index tables into byte arrays. Open payloads from source.OpenSlice. Keep existing path overloads as file-backed adapters. Ensure every source owns or references an async-disposable handle with clear lifetime.
 
-- [ ] Step 3: Run the VFS suite
+- [ ] Step 3: Implement CIA plausibility and routing
 
-    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter "CiaArchiveRoutingTests|ArchiveFileVfsTests|ArchiveVfsReaderTests"
+Read the 0x2020 CIA prefix and check HeaderSize, Type, ContentSize, 64-byte aligned final offset, and file length before selecting CiaVfsReader. If a .cia path fails plausibility, return L5-CIA-HEADER-001. Preserve synthetic ARC0 and XPCK branches and cancellation behavior.
 
-Expected result is that all routing tests pass.
+- [ ] Step 4: Run the VFS suite
 
-- [ ] Step 4: Commit
+    dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj --configuration Release --no-restore --filter "CiaArchiveRoutingTests|NestedArchiveSourceTests|ArchiveFileVfsTests|ArchiveVfsReaderTests"
 
-    git add src/ArcProbe.Vfs/Archives/ArchiveDirectoryFactory.cs src/ArcProbe.Vfs/Archives/ArchiveFileVfs.cs tests/ArcProbe.Vfs.Tests/Archives/CiaArchiveRoutingTests.cs
-    git commit -m "feat: route CIA through archive factory"
+Expected result is that all source-routing tests pass.
 
-- [ ] Step 5: Review
+- [ ] Step 5: Commit
 
-The review delegate checks synthetic compatibility, CIA plausibility false positives, error mapping, file sharing, and factory cancellation behavior.
+    git add src/ArcProbe.Vfs/Archives/ArchiveDirectoryFactory.cs src/ArcProbe.Vfs/Archives/ArchiveFileVfs.cs src/ArcProbe.Vfs/Archives/Arc0VfsReader.cs src/ArcProbe.Vfs/Archives/XpckVfsReader.cs src/ArcProbe.Vfs/Archives/Level5Arc0Directory.cs src/ArcProbe.Vfs/Archives/Level5XpckDirectory.cs tests/ArcProbe.Vfs.Tests/Archives/CiaArchiveRoutingTests.cs tests/ArcProbe.Vfs.Tests/Archives/NestedArchiveSourceTests.cs
+    git commit -m "feat: route nested archives through bounded sources"
 
-## Task 5: Integrate CIA targets with lint and static inspect
+- [ ] Step 6: Review
+
+The review delegate checks source lifetime, nested slice offsets, no FileStream.Position sharing, CIA plausibility false positives, synthetic compatibility, error mapping, and cancellation.
+
+
+## Task 5: Integrate CIA targets, nested CFG walk, and CLI options
 
 **Files:**
 - Modify src/ArcProbe.Application/UseCases/LintWorkspaceUseCase.cs
 - Modify src/ArcProbe.Application/UseCases/StaticCodeImageResolver.cs
-- Modify src/ArcProbe.Cli/Commands/CommandFactory.cs to add lint --scope and static inspect --target
+- Create src/ArcProbe.Application/UseCases/NestedContainerWalker.cs
 - Create tests/ArcProbe.Application.Tests/UseCases/CiaLintWorkspaceUseCaseTests.cs
-- Modify tests/ArcProbe.Application.Tests/UseCases/AnalyzeStaticFunctionUseCaseTests.cs
+- Create tests/ArcProbe.Application.Tests/UseCases/NestedContainerWalkerTests.cs
+- Modify tests/ArcProbe.Cli.Tests/CliContractTests.cs
+- Modify src/ArcProbe.Cli/Commands/CommandFactory.cs to add lint --scope and static inspect --target
 
 **Interfaces:**
 - LintWorkspaceUseCase.ResolveTargetAsync uses TryOpenSupportedContainerAsync for CIA, ARC0, and XPCK.
+- NestedContainerWalker recursively accepts an IArchiveDirectory and IArchiveByteSource-backed member stream, validates each parent with VerifyXpckContainerAsync, and yields outer and inner paths for CFG inspection.
 - lint adds --scope and passes the selected value into LintWorkspaceRequest.Scope.
 - static inspect adds optional --target. When present, it constructs an ArchiveFileVfs for that path; otherwise it keeps the profile-provided base VFS.
-- StaticCodeImageResolver.ResolveAsync accepts a root code.bin alias and then falls back to the configured vanillaCodeBinPath.
-- LintWorkspaceUseCase preserves auto, cfg, and all scope semantics.
-- cfg scope selects only CIA RomFS paths ending in .cfg.bin.
+- --profile remains the default workspace.profile.json and is required for Rizin, address base, and modCodeIpsPath even when --target is supplied.
+- StaticCodeImageResolver accepts expanded root code.bin and then falls back to the configured vanillaCodeBinPath.
+- cfg scope selects direct CIA RomFS CFG paths and recursively walks nested .fa, .xa, .pck, and .xc containers.
 - all scope validates nested ARC0/XPCK containers before applying the existing INFO skip for unmigrated IMGC/ANMC.
 - L5-CIA-NCCH-ENCRYPTED-001 remains an input error and never invokes a decryption service.
+- modCodeIpsPath is applied after .code BLZ expansion through the code.bin alias.
 
-- [ ] Step 1: Write failing application tests
+- [ ] Step 1: Write failing application and CLI tests
 
-Create tests for CLI lint --scope cfg on a synthetic CIA inspecting romfs/data/test.cfg.bin, lint --scope all validating nested test.xa and skipping an unsupported IMGC member only after parent validation, static inspect --target resolving root code.bin from CIA ExeFS, multiple code.bin candidates returning L5-CIA-CODE-AMBIGUOUS-001, malformed CIA failing with a CIA diagnostic instead of L5-CFG-LEVEL5-UNSUPPORTED-HEADER, encrypted NCCH failing before CFG inspectors or Rizin launch, and existing ARC0/direct CFG requests preserving baseline diagnostics.
+Create tests for CLI lint --scope cfg on a synthetic CIA inspecting a direct CFG and a CFG inside nested yw2_a.fa, lint --scope all validating nested test.xa and skipping an unsupported IMGC member only after parent validation, static inspect --target resolving root code.bin from a .code ExeFS entry with CompressExefsCode on, multiple code.bin candidates returning L5-CIA-CODE-AMBIGUOUS-001, malformed CIA failing with a CIA diagnostic instead of L5-CFG-LEVEL5-UNSUPPORTED-HEADER, encrypted NCCH failing before CFG inspectors or Rizin launch, --target without an explicit --profile using the default profile path, and existing ARC0/direct CFG requests preserving baseline diagnostics.
 
 Run:
 
-    dotnet test tests/ArcProbe.Application.Tests/ArcProbe.Application.Tests.csproj --configuration Release --no-restore --filter "CiaLintWorkspaceUseCaseTests|AnalyzeStaticFunctionUseCaseTests"
+    dotnet test tests/ArcProbe.Application.Tests/ArcProbe.Application.Tests.csproj tests/ArcProbe.Cli.Tests/ArcProbe.Cli.Tests.csproj --configuration Release --no-restore --filter "CiaLintWorkspaceUseCaseTests|NestedContainerWalkerTests|CliContractTests"
 
-Expected result is that tests fail because CIA target resolution is not wired.
+Expected result is a compile failure because CIA target resolution and nested walking are not wired.
 
-- [ ] Step 2: Implement target resolution
+- [ ] Step 2: Implement target resolution and nested walking
 
-Use the CIA VFS as the target.Vfs returned by ResolveTargetAsync. Keep ResolvedLintTarget.IsRealArchive true for CIA. Do not add a second lint path. Reuse existing WorkspaceIpsOverlay and ArchiveDirectoryFactory.VerifyXpckContainerIfPresentAsync.
+Use CIA VFS as target.Vfs. Keep ResolvedLintTarget.IsRealArchive true for CIA. Do not add a second lint path. Reuse existing WorkspaceIpsOverlay and ArchiveDirectoryFactory.VerifyXpckContainerIfPresentAsync. For each direct RomFS container member, open a source slice and recurse through ARC0/XPCK/XFSP until CFG members are reached. Preserve outer and inner paths separately and produce outer!inner diagnostic locations.
 
-- [ ] Step 3: Implement code.bin alias selection
+- [ ] Step 3: Implement code alias and CLI options
 
-During CIA catalog construction, expose root code.bin only for exactly one decrypted executable NCCH containing one ExeFS code entry. If zero or multiple candidates exist, preserve the explicit content path and return the typed ambiguity diagnostic when root resolution is requested.
+Expose root code.bin only for exactly one decrypted executable CXI containing one physical .code entry. Decode BLZ on demand. Add lint --scope with auto, cfg, and all values. Add static inspect --target while retaining the default profile path and profile-provided Rizin/IPS settings.
 
-- [ ] Step 4: Run focused application tests
+- [ ] Step 4: Run focused application and CLI tests
 
-Run the filter from Step 1 and verify every CIA test and existing static-analysis test passes.
+Run the filter from Step 1 and verify every CIA, nested walk, CLI, and existing static-analysis test passes.
 
 - [ ] Step 5: Commit
 
-    git add src/ArcProbe.Application src/ArcProbe.Cli/Commands/CommandFactory.cs tests/ArcProbe.Application.Tests/UseCases
+    git add src/ArcProbe.Application/UseCases/LintWorkspaceUseCase.cs src/ArcProbe.Application/UseCases/StaticCodeImageResolver.cs src/ArcProbe.Application/UseCases/NestedContainerWalker.cs src/ArcProbe.Cli/Commands/CommandFactory.cs tests/ArcProbe.Application.Tests/UseCases/CiaLintWorkspaceUseCaseTests.cs tests/ArcProbe.Application.Tests/UseCases/NestedContainerWalkerTests.cs tests/ArcProbe.Cli.Tests/CliContractTests.cs
     git commit -m "feat: lint and inspect decrypted CIA targets"
 
 - [ ] Step 6: Review
 
-The review delegate checks scope behavior, INFO skip ordering, code alias determinism, modCodeIpsPath overlays, and unchanged CLI/MCP contracts.
+The review delegate checks scope behavior, recursive nested CFG coverage, INFO skip ordering, .code/BLZ alias determinism, modCodeIpsPath overlays, profile defaults, and unchanged CLI/MCP contracts.
+
 
 ## Task 6: Add diagnostics, limits, and fixture regression coverage
 
@@ -281,31 +324,33 @@ The review delegate checks scope behavior, INFO skip ordering, code alias determ
 
 **Interfaces:**
 - Every CIA exception maps to a Diagnostic with a stable L5-CIA-* code.
-- Limits are named constants in the CIA, NCCH, and RomFS readers and are testable.
-- Diagnostics expose the failing virtual location and an actionable remediation hint.
+- L5-CIA-CONTENT-002 is a warning when TMD encryption metadata conflicts with readable NCCH NoCrypto evidence.
+- L5-CIA-NCCH-BLZ-001 covers BLZ footer, backward distance, output-size, and output-limit failures.
+- Limits are named constants in the CIA, NCCH, BLZ, RomFS, and nested-container readers and are testable.
+- Diagnostics expose outer and inner locations without leaking raw host paths or payload bytes.
 
 - [ ] Step 1: Write failing tests
 
-Cover content-count limit, ExeFS entry-count limit, RomFS metadata limit, path-length limit, integer overflow, cancellation, encrypted NCCH, unsupported NCCH, and multiple code.bin candidates. Assert severity Error and CLI status FAILED.
+Cover content-count limit, TMD ContentSize overflow, ExeFS entry-count limit, BLZ output limit, RomFS IVFC metadata limit, path-length limit, integer overflow, cancellation, TMD/NoCrypto mismatch warning, encrypted NCCH, unsupported NCCH, nested container failure, and multiple code.bin candidates. Assert Error severity for failures, Warning severity for L5-CIA-CONTENT-002, and CLI status FAILED when any Error exists.
 
 - [ ] Step 2: Implement typed mapping and limits
 
-Convert parser exceptions into the existing diagnostic model without leaking raw host paths or payload bytes. Enforce limits before allocating metadata collections. Return cancellation unchanged.
+Convert parser exceptions into the existing diagnostic model without leaking raw host paths or payload bytes. Enforce limits before allocating metadata collections. Preserve nested outer!inner locations. Return cancellation unchanged.
 
 - [ ] Step 3: Run focused diagnostic tests
 
     dotnet test tests/ArcProbe.Vfs.Tests/ArcProbe.Vfs.Tests.csproj tests/ArcProbe.Application.Tests/ArcProbe.Application.Tests.csproj --configuration Release --no-restore --filter "CiaLimitTests|CiaDiagnosticMappingTests"
 
-Expected result is that all limit and mapping cases pass.
+Expected result is that all limit, warning, and mapping cases pass.
 
 - [ ] Step 4: Commit
 
-    git add src/ArcProbe.Vfs/Archives/CiaFormatException.cs src/ArcProbe.Application tests/ArcProbe.Vfs.Tests/Archives/CiaLimitTests.cs tests/ArcProbe.Application.Tests/UseCases/CiaDiagnosticMappingTests.cs
+    git add src/ArcProbe.Vfs/Archives/CiaFormatException.cs src/ArcProbe.Application/Archives/ArchiveDiagnosticMapper.cs src/ArcProbe.Application/UseCases/UseCaseDiagnostics.cs src/ArcProbe.Application tests/ArcProbe.Vfs.Tests/Archives/CiaLimitTests.cs tests/ArcProbe.Application.Tests/UseCases/CiaDiagnosticMappingTests.cs
     git commit -m "test: harden CIA diagnostics and limits"
 
 - [ ] Step 5: Review
 
-The review delegate checks that limits are enforced before allocation, diagnostics do not include copyrighted bytes, and cancellation is not converted into a misleading format error.
+The review delegate checks that limits are enforced before allocation, diagnostics do not include copyrighted bytes, warnings do not mask errors, and cancellation is not converted into a misleading format error.
 
 ## Task 7: Add opt-in local verification and complete regression gates
 
@@ -339,8 +384,8 @@ The script checks Length, LastWriteTimeUtc, and SHA-256 before and after. It rej
 
 Document:
 
-- dotnet run --project src/ArcProbe.Cli -- lint --target <decrypted.cia> --scope cfg
-- dotnet run --project src/ArcProbe.Cli -- static inspect --target <decrypted.cia> --addr <address>
+- dotnet run --project src/ArcProbe.Cli -- --profile <profile> lint --target <decrypted.cia> --scope cfg
+- dotnet run --project src/ArcProbe.Cli -- --profile <profile> static inspect --target <decrypted.cia> --addr <address>
 - encrypted NCCH behavior
 - local-only real CIA policy
 - generated fixture policy
@@ -357,7 +402,7 @@ Expected result is a build with 0 warnings and 0 errors, all tests passing, and 
 
 - [ ] Step 5: Run local CIA verification only when the supplied path is available
 
-Use the user-supplied local path through -CiaPath. Never hard-code the path. Confirm that input length, LastWriteTimeUtc, and SHA-256 are unchanged. Remove generated outputs after the run.
+Use the user-supplied local path through -CiaPath and the workspace profile through -ProfilePath. Never hard-code either path. Confirm that input length, LastWriteTimeUtc, and SHA-256 are unchanged. Remove generated outputs after the run.
 
 - [ ] Step 6: Commit
 
