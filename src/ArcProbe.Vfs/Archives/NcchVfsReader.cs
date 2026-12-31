@@ -160,12 +160,12 @@ internal static class NcchVfsReader
         }
 
         var exHeaderSizeBytes = (long)BinaryPrimitives.ReadUInt32LittleEndian(header.AsSpan(ExHeaderSizeBytesOffset, 4));
-        if (exHeaderSizeBytes > content.Length - HeaderSize)
+        if (exHeaderSizeBytes > headerContentSizeBytes - HeaderSize)
         {
             throw new CiaFormatException(
                 BoundaryDiagnosticCode,
                 location,
-                $"ExHeader size <= 0x{content.Length - HeaderSize:X}",
+                $"ExHeader size <= 0x{headerContentSizeBytes - HeaderSize:X}",
                 $"0x{exHeaderSizeBytes:X}",
                 BoundaryRemediationHint);
         }
@@ -195,15 +195,16 @@ internal static class NcchVfsReader
             compressExefsCode = (sciFlag[0] & SciCompressExefsCodeFlag) != 0;
         }
 
-        var plain = ReadSection(header, PlainRegionOffset, PlainRegionSizeOffset, mediaUnit, content.Length, "Plain", location);
-        var logo = ReadSection(header, LogoRegionOffset, LogoRegionSizeOffset, mediaUnit, content.Length, "Logo", location);
-        var exeFs = ReadSection(header, ExeFsRegionOffset, ExeFsRegionSizeOffset, mediaUnit, content.Length, "ExeFS", location);
-        var romFs = ReadSection(header, RomFsRegionOffset, RomFsRegionSizeOffset, mediaUnit, content.Length, "RomFS", location);
+        var plain = ReadSection(header, PlainRegionOffset, PlainRegionSizeOffset, mediaUnit, headerContentSizeBytes, "Plain", location);
+        var logo = ReadSection(header, LogoRegionOffset, LogoRegionSizeOffset, mediaUnit, headerContentSizeBytes, "Logo", location);
+        var exeFs = ReadSection(header, ExeFsRegionOffset, ExeFsRegionSizeOffset, mediaUnit, headerContentSizeBytes, "ExeFS", location);
+        var romFs = ReadSection(header, RomFsRegionOffset, RomFsRegionSizeOffset, mediaUnit, headerContentSizeBytes, "RomFS", location);
 
         ValidateHashRegionSize(header, ExeFsHashRegionSizeOffset, mediaUnit, exeFs.Length, "ExeFS", location);
         ValidateHashRegionSize(header, RomFsHashRegionSizeOffset, mediaUnit, romFs.Length, "RomFS", location);
 
         ValidateNoOverlap(
+            headerContentSizeBytes,
             exHeaderSizeBytes,
             plain,
             logo,
@@ -213,7 +214,7 @@ internal static class NcchVfsReader
 
         return new NcchLayout(
             content.Offset,
-            content.Length,
+            headerContentSizeBytes,
             exeFs.Offset,
             exeFs.Length,
             romFs.Offset,
@@ -372,6 +373,7 @@ internal static class NcchVfsReader
     }
 
     private static void ValidateNoOverlap(
+        long contentLength,
         long exHeaderSizeBytes,
         SectionRange plain,
         SectionRange logo,
@@ -411,10 +413,25 @@ internal static class NcchVfsReader
 
         regions.Sort(static (left, right) => left.Offset.CompareTo(right.Offset));
 
-        for (var i = 1; i < regions.Count; i++)
+        for (var i = 0; i < regions.Count; i++)
         {
-            var previous = regions[i - 1];
             var current = regions[i];
+            if (current.Offset < 0 || current.Length < 0 || current.Offset > contentLength || current.Length > contentLength - current.Offset)
+            {
+                throw new CiaFormatException(
+                    BoundaryDiagnosticCode,
+                    location,
+                    $"NCCH section within decoded ContentSize 0x{contentLength:X}",
+                    $"{current.Name} [0x{current.Offset:X}, length 0x{current.Length:X})",
+                    BoundaryRemediationHint);
+            }
+
+            if (i == 0)
+            {
+                continue;
+            }
+
+            var previous = regions[i - 1];
             var previousEnd = checked(previous.Offset + previous.Length);
             if (current.Offset < previousEnd)
             {

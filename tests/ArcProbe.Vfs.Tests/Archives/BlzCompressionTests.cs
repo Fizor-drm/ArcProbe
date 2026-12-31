@@ -76,6 +76,8 @@ public sealed class BlzCompressionTests
 
     [Theory]
     [InlineData(7, 16, 4)]   // headerLen < 8
+    [InlineData(12, 16, 4)]  // headerLen > 0x0B
+    [InlineData(16, 16, 4)]  // headerLen > 0x0B and == compressedLen
     [InlineData(17, 16, 4)]  // headerLen > compressedLen
     [InlineData(8, 0, 4)]    // compressedLen == 0
     [InlineData(8, 17, 4)]   // compressedLen > input length
@@ -88,6 +90,19 @@ public sealed class BlzCompressionTests
             BlzCompression.Decompress(input, "exefs/code.bin"));
 
         Assert.Equal("L5-CIA-NCCH-BLZ-001", ex.DiagnosticCode);
+    }
+
+    [Fact]
+    public void Decompress_RejectsHeaderLengthAbove0x0BEvenWhenStreamIsOtherwiseValid()
+    {
+        var original = BuildPatternWithRepeats();
+        var compressed = EncodeBlzFixture(original, extraFooterPadding: 4); // headerLength = 12 (0x0C)
+
+        var ex = Assert.Throws<CiaFormatException>(() =>
+            BlzCompression.Decompress(compressed, "exefs/code.bin"));
+
+        Assert.Equal("L5-CIA-NCCH-BLZ-001", ex.DiagnosticCode);
+        Assert.Contains("headerLength=12", ex.Actual, StringComparison.Ordinal);
     }
 
     [Fact]

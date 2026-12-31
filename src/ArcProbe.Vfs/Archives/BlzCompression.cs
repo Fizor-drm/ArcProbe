@@ -6,6 +6,7 @@ internal static class BlzCompression
 {
     internal const string DiagnosticCode = "L5-CIA-NCCH-BLZ-001";
     internal const int FooterSize = 8;
+    internal const int MaximumHeaderLength = 0x0B;
     internal const int MaximumInputBytes = 32 * 1024 * 1024;
     internal const int MaximumOutputBytes = 64 * 1024 * 1024;
 
@@ -47,12 +48,13 @@ internal static class BlzCompression
 
         if (compressedLength == 0 ||
             headerLength < FooterSize ||
+            headerLength > MaximumHeaderLength ||
             headerLength > compressedLength ||
             compressedLength > compressed.Length)
         {
             throw CreateException(
                 location,
-                $"valid BLZ footer with headerLength in [{FooterSize}, compressedLength] and compressedLength in [1, {compressed.Length}]",
+                $"valid BLZ footer with headerLength in [{FooterSize}, {MaximumHeaderLength}] (<= compressedLength) and compressedLength in [1, {compressed.Length}]",
                 $"headerLength={headerLength}, compressedLength={compressedLength}, inputLength={compressed.Length}");
         }
 

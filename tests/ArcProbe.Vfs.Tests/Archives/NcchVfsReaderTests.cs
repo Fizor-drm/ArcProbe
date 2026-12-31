@@ -271,6 +271,76 @@ public sealed class NcchVfsReaderTests : IDisposable
     }
 
     [Fact]
+    public async Task ReadLayoutAsync_UsesDecodedHeaderContentSizeAsSectionBoundaryWhenSmallerThanTmdLength()
+    {
+        // Build an NCCH payload of 0x1000 bytes (TMD length), but set NCCH header ContentSize to 6 units (0x0C00 bytes).
+        // ExeFS [0x0A00, 0x0E00) stays inside TMD length 0x1000, yet exceeds decoded NCCH ContentSize 0x0C00.
+        var ncch = BuildNcch(
+            flags5: 0x02,
+            flags6: 0,
+            flags7: 0x04,
+            exHeaderSizeBytes: 0x400,
+            exeFsOffsetUnits: 0x05,
+            exeFsSizeUnits: 0x02);
+        var padded = new byte[0x1000];
+        ncch.CopyTo(padded, 0);
+        BinaryPrimitives.WriteUInt32LittleEndian(padded.AsSpan(0x104, 4), 6);
+
+        var (source, record) = OpenSingleContentCia(padded, tmdContentType: 0x0000);
+        await using var _ = source;
+
+        var ex = await Assert.ThrowsAsync<CiaFormatException>(() =>
+            NcchVfsReader.ReadLayoutAsync(source, record, CancellationToken.None));
+
+        Assert.Equal("L5-CIA-NCCH-BOUNDARY-001", ex.DiagnosticCode);
+    }
+
+    [Fact]
+    public async Task ReadLayoutAsync_RejectsExHeaderExceedingDecodedHeaderContentSizeWhenSmallerThanTmdLength()
+    {
+        var ncch = BuildNcch(
+            flags5: 0x02,
+            flags6: 0,
+            flags7: 0x04,
+            exHeaderSizeBytes: 0x400);
+        var padded = new byte[0x1000];
+        ncch.CopyTo(padded, 0);
+        // Header ContentSize = 2 units (0x400 bytes) leaves only 0x200 bytes for ExHeader, less than 0x400.
+        BinaryPrimitives.WriteUInt32LittleEndian(padded.AsSpan(0x104, 4), 2);
+
+        var (source, record) = OpenSingleContentCia(padded, tmdContentType: 0x0000);
+        await using var _ = source;
+
+        var ex = await Assert.ThrowsAsync<CiaFormatException>(() =>
+            NcchVfsReader.ReadLayoutAsync(source, record, CancellationToken.None));
+
+        Assert.Equal("L5-CIA-NCCH-BOUNDARY-001", ex.DiagnosticCode);
+    }
+
+    [Fact]
+    public async Task ReadLayoutAsync_ReturnsDecodedHeaderContentSizeAsLayoutContentLength()
+    {
+        var ncch = BuildNcch(
+            flags5: 0x02,
+            flags6: 0,
+            flags7: 0x04,
+            exHeaderSizeBytes: 0x400,
+            exeFsOffsetUnits: 0x05,
+            exeFsSizeUnits: 0x02);
+        var padded = new byte[0x1200];
+        ncch.CopyTo(padded, 0);
+        var headerContentSize = BinaryPrimitives.ReadUInt32LittleEndian(ncch.AsSpan(0x104, 4)) * 0x200L;
+
+        var (source, record) = OpenSingleContentCia(padded, tmdContentType: 0x0000);
+        await using var _ = source;
+
+        var layout = await NcchVfsReader.ReadLayoutAsync(source, record, CancellationToken.None);
+
+        Assert.True(headerContentSize < record.Length);
+        Assert.Equal(headerContentSize, layout.ContentLength);
+    }
+
+    [Fact]
     public async Task ReadLayoutAsync_RejectsHeaderContentSizeExceedingRecordLength()
     {
         var ncch = BuildNcch(flags5: 0x01, flags6: 0, flags7: 0x04, exHeaderSizeBytes: 0);
